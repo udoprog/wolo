@@ -270,7 +270,7 @@ impl Service {
         } else {
             for &index in &indexes {
                 let host = &mut hosts[index];
-                host.macs.extend(macs.clone().into_iter());
+                host.macs.extend(macs.clone());
                 host.names
                     .extend(names.clone().into_iter().map(|n| n.as_ref().to_owned()));
                 host.preferred_name = preferred_name

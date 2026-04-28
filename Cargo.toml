@@ -10,6 +10,8 @@ readme = "README.md"
 homepage = "https://github.com/udoprog/wolo"
 repository = "https://github.com/udoprog/wolo"
 license = "MIT OR Apache-2.0"
+keywords = ["monitoring", "network"]
+categories = ["network-programming"]
 
 [dependencies]
 lib = { path = "lib" }
