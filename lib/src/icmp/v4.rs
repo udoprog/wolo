@@ -136,18 +136,14 @@ impl Header {
 fn sum_be16(data: &[u8]) -> u64 {
     let mut sum: u64 = 0;
 
-    let mut chunks = data.chunks_exact(2);
+    let (chunks, remainder) = data.as_chunks::<2>();
 
-    for c in chunks.by_ref() {
-        let &[a, b] = c else {
-            continue;
-        };
-
+    for &[a, b] in chunks {
         let word = u16::from_be_bytes([a, b]);
         sum += word as u64;
     }
 
-    if let &[last] = chunks.remainder() {
+    if let &[last] = remainder {
         let word = u16::from_be_bytes([last, 0]);
         sum += word as u64;
     }
