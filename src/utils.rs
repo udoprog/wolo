@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use anyhow::Error;
 use minijinja::Environment;
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
 use relative_path::RelativePath;
 use serde::Serialize;
 
@@ -19,16 +21,20 @@ impl Templates {
     /// Render a template by name.
     pub(crate) fn render(&self, name: &str, context: impl Serialize) -> Result<String, Error> {
         let template = self.env.get_template(name)?;
-        let rendered = template.render(context)?;
+        let rendered = template.render(Serde(context))?;
         Ok(rendered)
     }
 }
 
 pub(crate) fn load_templates() -> Result<Templates, Error> {
     let mut env = Environment::new();
-    env.set_keep_trailing_newline(false);
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
+    env.set_syntax(
+        SyntaxConfig::builder()
+            .keep_trailing_newline(false)
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()?,
+    );
 
     for name in embed::iter() {
         let path = RelativePath::new(name.as_ref());

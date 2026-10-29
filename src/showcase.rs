@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use macaddr::MacAddr6;
 use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
