@@ -143,8 +143,12 @@ impl Pinger {
         set_recv_err(&socket, level, recv_err).map_err(ErrorKind::SetRecvErr)?;
         set_packet_info(&socket, level, packet_info).map_err(ErrorKind::SetPacketInfo)?;
 
+        // SAFETY: `OwnedFd` keeps the descriptor open until the `AsyncFd` is dropped.
+        let socket =
+            unsafe { AsyncFd::register(socket) }.map_err(|e| ErrorKind::AsyncFd(e.into()))?;
+
         Ok(Self {
-            socket: AsyncFd::new(socket).map_err(ErrorKind::AsyncFd)?,
+            socket,
             raw_socket: false,
             seq: AtomicU16::new(0),
         })
