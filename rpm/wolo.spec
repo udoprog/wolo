@@ -1,5 +1,5 @@
 Name:           wolo
-Version:        0.0.7
+Version:        0.0.8
 Release:        1%{?dist}
 Summary:        Simple network monitoring in Rust.
 

@@ -1,16 +1,18 @@
 [package]
 name = "wolo"
-version = "0.0.7"
+version = "0.0.8"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.91"
 description = "A lightweight rust service to do basic network monitoring."
 documentation = "https://docs.rs/wolo"
 readme = "README.md"
+homepage = "https://udoprog.github.io/wolo/"
 repository = "https://github.com/udoprog/wolo"
 license = "MIT OR Apache-2.0"
 keywords = ["monitoring", "network"]
 categories = ["network-programming"]
+exclude = ["/site"]
 
 [dependencies]
 lib = { path = "lib" }
@@ -39,3 +41,4 @@ slab = "0.4.11"
 [workspace]
 resolver = "3"
 members = ["lib"]
+exclude = ["site"]

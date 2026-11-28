@@ -1,29 +1,47 @@
 name: Release
 
 on:
+  push:
+    tags:
+    - '[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       version:
         description: 'Version to release'
         required: true
-        default: 'nightly'
+        default: "%date"
         type: choice
         options:
-        - nightly
         - "%date"
-  push:
-    tags:
-    - '*'
+        - nightly
 
 env:
-  KICK_VERSION: >-
-    ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.version || 'nightly' }}
+  KICK_VERSION: "${{github.event.inputs.version}} || %{github.tag}"
+  RUST_LOG: kick=trace
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+        - {os: ubuntu-latest, method: gzip}
+    steps:
+    - uses: udoprog/actions@kick
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo build --release -p wolo
+    - run: kick ${{matrix.method}} --output dist
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dist-${{matrix.os}}
+        path: dist
+
   fedora:
     runs-on: ubuntu-latest
     strategy:
@@ -50,13 +68,13 @@ jobs:
 
   publish:
     permissions: write-all
-    needs: [fedora]
+    needs: [build, fedora]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
     - uses: actions/download-artifact@v8
       with: {pattern: "dist-*", merge-multiple: true, path: dist}
     - uses: udoprog/actions@kick
-    - run: kick gh release --github-action --upload "dist/*"
+    - run: kick gh release --upload "dist/*" --github-action
       env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
