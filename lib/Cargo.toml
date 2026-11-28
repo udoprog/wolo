@@ -1,8 +1,8 @@
 [package]
 name = "lib"
 edition = "2024"
-publish = false
 rust-version = "1.91"
+publish = false
 
 [dependencies]
 libc = "0.2.177"

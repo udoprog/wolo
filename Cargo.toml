@@ -1,13 +1,12 @@
 [package]
 name = "wolo"
-version = "0.0.6"
+version = "0.0.7"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.91"
 description = "A lightweight rust service to do basic network monitoring."
 documentation = "https://docs.rs/wolo"
 readme = "README.md"
-homepage = "https://github.com/udoprog/wolo"
 repository = "https://github.com/udoprog/wolo"
 license = "MIT OR Apache-2.0"
 keywords = ["monitoring", "network"]
