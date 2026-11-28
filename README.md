@@ -53,6 +53,19 @@ those with a configured MAC address.
 
 <br>
 
+## Updating
+
+A wolo installed with `install.sh` updates itself to the latest release in
+place:
+
+```sh
+wolo update
+```
+
+An RPM install refuses this; update it with `sudo dnf upgrade wolo` instead.
+
+<br>
+
 ## Configuration
 
 The wolo service can take configuration from multiple sources:

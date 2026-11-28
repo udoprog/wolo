@@ -51,6 +51,19 @@
 //!
 //! <br>
 //!
+//! ## Updating
+//!
+//! A wolo installed with `install.sh` updates itself to the latest release in
+//! place:
+//!
+//! ```sh
+//! wolo update
+//! ```
+//!
+//! An RPM install refuses this; update it with `sudo dnf upgrade wolo` instead.
+//!
+//! <br>
+//!
 //! ## Configuration
 //!
 //! The wolo service can take configuration from multiple sources:
@@ -126,7 +139,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::task;
 
@@ -142,6 +155,7 @@ mod mokuro;
 mod network;
 mod ping_loop;
 mod showcase;
+mod update;
 mod utils;
 mod wake_on_lan;
 
@@ -206,6 +220,14 @@ struct Opts {
     /// Replaces real hostnames, macs, and ips with fake ones for demonstration.
     #[clap(long)]
     showcase: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Update wolo to the latest release on GitHub.
+    Update,
 }
 
 #[tokio::main]
@@ -235,6 +257,10 @@ async fn inner() -> Result<()> {
             return Ok(());
         }
     };
+
+    if let Some(Command::Update) = opts.command {
+        return update::run().await;
+    }
 
     let mut config = Config::default();
 
