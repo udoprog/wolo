@@ -37,9 +37,7 @@ uuid = { version = "1.18.1", features = ["serde"] }
 rand = "0.10.3"
 toml = "1.1.8"
 slab = "0.4.11"
-reqwest = { version = "0.13.5", features = ["json"] }
-tar = "0.4.46"
-flate2 = "1.1.11"
+reinstallme = { version = "0.1.0", features = ["reinstall"] }
 
 [workspace]
 resolver = "3"
