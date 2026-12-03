@@ -5,19 +5,25 @@
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/wolo/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/wolo/actions?query=branch%3Amain)
 [<img alt="chat on discord" src="https://img.shields.io/discord/558644981137670144.svg?logo=discord&style=flat-square" height="20">](https://discord.gg/v5AeNkT)
 
-**wolo** is one small service that shows which hosts on your LAN are up and
-wakes the sleeping ones with a click (Wake-on-LAN). Point it at the
-`/etc/hosts` and `/etc/ethers` files you already maintain and you have a
-status page for your network, with no database and no agent on any machine.
+**wolo** is a small web service for Linux that checks which machines on your
+local network are reachable and lets you wake sleeping ones from your browser
+(Wake-on-LAN). It reads the `/etc/hosts` and `/etc/ethers` files you already
+maintain, giving you a status page for your network with no database and no
+agent to install on other devices.
 
-Try the [live site](https://udoprog.github.io/wolo/) for a look.
+See the [project site](https://udoprog.github.io/wolo/) for an overview and
+screenshots.
 
-* **No root needed.** Hosts are probed with unprivileged ICMP.
-* **Uses what you have.** Reads `/etc/hosts` and `/etc/ethers`, and reloads
-  them live when they change.
-* **Works anywhere.** Responsive on mobile, and every page works without
-  JavaScript, even in lynx.
-* **Your own landing page.** A plain markdown file, editable while running.
+* **No root needed.** Pings hosts over IPv4 and IPv6 using unprivileged ICMP
+  sockets.
+* **Uses what you have.** Reads hostnames from `/etc/hosts` and hardware
+  (MAC) addresses from `/etc/ethers`, reloading them automatically when they
+  change.
+* **Works without JavaScript.** Plain HTML pages work on phones, desktops,
+  and text-only browsers like Lynx; optional JavaScript adds live refresh
+  and click-to-copy buttons.
+* **Simple Markdown home page.** Build the root page from a plain Markdown
+  file and edit it while wolo is running.
 
 <table>
 <tr>
@@ -31,25 +37,25 @@ Try the [live site](https://udoprog.github.io/wolo/) for a look.
 
 ## Getting started
 
-Install the latest release:
+On Linux (`x86_64`), install the latest release:
 
 ```sh
 curl -fsSL https://udoprog.github.io/wolo/install.sh | sh
 ```
 
-On Fedora, install the RPM from the [GitHub
-releases](https://github.com/udoprog/wolo/releases) instead.
+On Fedora, install the RPM (which includes a systemd service unit) from the
+[GitHub releases](https://github.com/udoprog/wolo/releases) instead.
 
-Populate `/etc/ethers` (`man ethers`) and/or `/etc/hosts` (`man hosts`), then
-run:
+Populate `/etc/hosts` (`man hosts`) with hostnames and `/etc/ethers`
+(`man ethers`) with MAC addresses, then run:
 
 ```sh
 wolo --bind 127.0.0.1:3000 --home home.md
 ```
 
-The `home.md` populates the landing page, see [Landing Page](#landing-page)
-below. The `/network` page shows the state of every host and lets you wake
-those with a configured MAC address.
+The `home.md` file populates the root page; see [Landing Page](#landing-page)
+below. Open `/network` to see the ping status of every host and wake those
+with a configured MAC address.
 
 <br>
 
@@ -68,59 +74,55 @@ An RPM install refuses this; update it with `sudo dnf upgrade wolo` instead.
 
 ## Configuration
 
-The wolo service can take configuration from multiple sources:
+wolo reads configuration from several sources:
 
-* By default we parse `/etc/hosts` to find hosts to interact with.
-  Additional hosts files can be specified using `--hosts <path>`.
-* By default we parse `/etc/ethers` to find and associate hosts with MAC
-  addresses. Additional files of this format can be specified using
-  `--ethers <path>`.
-* Any number of optional configuration files can be specified using
-  `--config <path>`.
+* By default it reads `/etc/hosts` for hostnames to monitor. Pass
+  `--hosts <path>` (repeatable) to use other hosts files instead.
+* By default it reads `/etc/ethers` to pair hostnames with MAC addresses.
+  Pass `--ethers <path>` (repeatable) to use other ethers files instead.
+* By default it reads `/etc/wolo/config.toml` if present. Pass
+  `--config <path>` (repeatable) to load other optional TOML configuration
+  files.
 
-The configuration files are in toml, and have the following format:
+Configuration files use TOML in this format:
 
 ```toml
-# The default socket address to bind to.
-# Can be IPv4 or IPv6.
+# Address and port to listen on (IPv4 or IPv6).
 bind = "localhost:3000"
 
-# Simple variant of a list of hosts.
-hosts = ["example.com", "another.example.com"]
-
-# Detailed host configuration.
+# Per-host configuration (keyed by hostname).
 [hosts."example.com"]
-# Collection of mac addresses associated with this host.
+# MAC addresses associated with this host.
 macs = ["00:11:22:33:44:55"]
-# Setting the preferred name will make it so that only this name is
-# displayed in the network view for this host.
+# If set, only this name is displayed in the network view for this host.
 preferred_name = "example"
-# Whether this host should be ignored.
+# Whether to hide and skip this host.
 #
-# Additional hosts to be ignored can be specified with the
-# `--ignore-host` option.
+# Additional hosts to ignore can also be passed with `--ignore-host`.
 ignore = false
+
+# Or list hostnames directly without per-host options:
+# hosts = ["example.com", "another.example.com"]
 ```
 
 <br>
 
 #### Landing Page
 
-We expect a landing page to be specified in markdown either through the
-`home` option or the `--home` cli option. This can be dynamically changed
-while the service is running.
+The root page is read from `/etc/wolo/home.md` by default, or from paths
+given via the `home` config key or `--home` CLI option (falling back to a
+built-in default page if none exist). The file is re-read on each request,
+so edits appear on refresh without restarting wolo.
 
 ```md
 # wolo
 
-This is the landing page for your wolo installation. Please edit it by copying
-it from the README.md and specify an alternative path using the --home option.
+This is the landing page for your wolo installation. Edit it and pass its
+path with --home.
 
 * [Network](/network)
-* [Github](https://github.com/udoprog/wolo)
+* [GitHub](https://github.com/udoprog/wolo)
 ```
 
-Note that arbitrary markdown is not supported. Only the given structures are
-supported. The first title, paragraphs and links in list will simply be
-extracted and used to build the landing page. Warnings will be emitted for
-entries which are currently skipped.
+Arbitrary Markdown is not supported: `#` lines set the page title,
+`* [Label](url)` lines add links, and other lines are shown as plain text.

@@ -23,6 +23,6 @@ impl Route {
     }
 
     pub fn title(&self) -> String {
-        String::from("wolo: lightweight network monitoring and Wake-on-LAN")
+        String::from("wolo: local network monitoring and Wake-on-LAN")
     }
 }

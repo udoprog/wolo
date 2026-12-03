@@ -14,28 +14,28 @@ const RUN_CMD: &str = "wolo --bind 127.0.0.1:3000 --home home.md";
 
 const FEATURES: &[(&str, &str)] = &[
     (
-        "Wake-on-LAN built in",
-        "Send magic Wake-on-LAN packets straight from the /network overview for any host with a configured MAC address.",
+        "Uses your existing host files",
+        "Reads hostnames from /etc/hosts and hardware (MAC) addresses from /etc/ethers, plus an optional TOML config file. Edits to hosts and ethers files are picked up automatically while wolo runs.",
     ),
     (
-        "ICMPv4 and ICMPv6 monitoring",
-        "Continuously pings hosts on your local network and reports their live reachability and latency.",
+        "Continuous ping monitoring",
+        "Pings each machine over IPv4 and IPv6 (ICMP) using unprivileged sockets, so wolo does not need root access. The /network page shows whether each host responds, its round-trip time, and any errors.",
     ),
     (
-        "Reads /etc/hosts and /etc/ethers",
-        "Picks up hostnames and MAC addresses from standard system files and reloads them automatically when they change.",
+        "Wake-on-LAN from the browser",
+        "Any host with a known MAC address gets a Wake button on /network. Clicking it broadcasts a Wake-on-LAN packet on the local network to power on or wake that machine.",
     ),
     (
         "Works without JavaScript",
-        "Responsive layout that works cleanly on phones, desktops and even text-mode browsers like lynx.",
+        "Every page is plain HTML that works on phones, desktops, and text-only browsers like Lynx. JavaScript is optional and only adds live refresh and click-to-copy buttons.",
     ),
     (
-        "Markdown landing page",
-        "Point --home at a Markdown file to serve a custom local dashboard with links that reloads on the fly.",
+        "Simple Markdown home page",
+        "The root page is built from a Markdown file with a title, short note, and list of links to your local services. Edit the file while wolo runs and refresh to see changes.",
     ),
     (
-        "Single lightweight binary",
-        "Written in Rust with embedded templates and static assets, ready to run as a systemd service or Fedora RPM.",
+        "Single binary for Linux",
+        "Written in Rust with its HTML templates and stylesheets built into one executable. Install it with the release script or as a Fedora RPM that includes a systemd service unit.",
     ),
 ];
 
@@ -49,40 +49,40 @@ struct Screenshot {
 const SCREENSHOTS: &[Screenshot] = &[
     Screenshot {
         title: "Landing page",
-        about: "A clean home page rendered from a simple Markdown file.",
+        about: "The root page, built from a Markdown file of text and links.",
         src: "gfx/home.png",
-        alt: "Default wolo landing page",
+        alt: "Default wolo landing page showing a title, short description, and links to Network and GitHub",
     },
     Screenshot {
         title: "Network overview",
-        about: "Live host status with one-click Wake-on-LAN.",
+        about: "IPv4 and IPv6 ping results, round-trip times, and a Wake button for each host.",
         src: "gfx/network.png",
-        alt: "wolo network overview page",
+        alt: "wolo network overview page showing hosts with Wake buttons, MAC addresses, and ICMPv4 and ICMPv6 ping results",
     },
     Screenshot {
-        title: "Works in lynx",
-        about: "Every page works in a basic browser without JavaScript.",
+        title: "Works in Lynx",
+        about: "The same network page in a terminal browser, with no JavaScript required.",
         src: "gfx/lynx.png",
-        alt: "wolo network page rendered in lynx",
+        alt: "wolo network page rendered in the Lynx terminal browser",
     },
 ];
 
-const CONFIG_TOML: &str = r#"# Default socket address to bind to (IPv4 or IPv6).
+const CONFIG_TOML: &str = r#"# Address and port to listen on (IPv4 or IPv6).
 bind = "localhost:3000"
 
-# Simple list of hosts to monitor.
-hosts = ["example.com", "another.example.com"]
-
-# Detailed host configuration.
+# Per-host settings (keyed by hostname).
 [hosts."example.com"]
 macs = ["00:11:22:33:44:55"]
 preferred_name = "example"
-ignore = false"#;
+ignore = false
+
+# Or list hostnames directly without per-host options:
+# hosts = ["example.com", "another.example.com"]"#;
 
 const HOME_MD: &str = r#"# wolo
 
 This is the landing page for your wolo installation.
-Edit it and pass its path with `--home`.
+Edit it and pass its path with --home.
 
 * [Network](/network)
 * [GitHub](https://github.com/udoprog/wolo)"#;
@@ -128,11 +128,12 @@ pub fn Home() -> Html {
         <main class={class::HOME}>
             <section class={class::HERO}>
                 <Stack gap={Gap::Loose}>
-                    <h1 class={class::HERO_TITLE}>{ "Lightweight network monitoring and Wake-on-LAN" }</h1>
+                    <h1 class={class::HERO_TITLE}>{ "Monitor your local network and wake sleeping machines" }</h1>
                     <p class={class::LEAD}>
-                        { "wolo is a small Rust service that monitors hosts from /etc/hosts and \
-                           /etc/ethers over ICMP and lets you wake them with magic Wake-on-LAN \
-                           packets from any browser." }
+                        { "wolo is a small web service for Linux that checks which machines on \
+                           your local network are reachable and lets you wake sleeping ones from \
+                           your browser. It reads the host files you already keep on the system, \
+                           with no database and no agent to install on other devices." }
                     </p>
                     <Cluster>
                         <Button variant={ButtonVariant::Primary} href="#install">{ "Install" }</Button>
@@ -144,7 +145,7 @@ pub fn Home() -> Html {
 
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
-                    <SectionHead title={html! { "Why wolo" }} />
+                    <SectionHead title={html! { "How it works" }} />
                     <CardGrid size={GridSize::Wide}>
                         { for FEATURES.iter().map(|(title, text)| html! {
                             <Card tag="li" gap={Gap::Snug}>
@@ -175,8 +176,12 @@ pub fn Home() -> Html {
                 <Stack gap={Gap::Loose}>
                     <SectionHead title={html! { "Configuration" }} />
                     <p class={class::MUTED}>
-                        { "Populate " }<code>{ "/etc/ethers" }</code>{ " and " }
-                        <code>{ "/etc/hosts" }</code>{ ", then start wolo:" }
+                        { "By default, wolo reads " }<code>{ "/etc/hosts" }</code>
+                        { " for hostnames and " }<code>{ "/etc/ethers" }</code>
+                        { " for MAC addresses, and listens on " }
+                        <code>{ "http://127.0.0.1:3000" }</code>
+                        { ". Open " }<code>{ "/network" }</code>
+                        { " for the host overview, or pass custom paths when starting wolo:" }
                     </p>
                     <Cluster nowrap=true class={class::COMMAND}>
                         <CodeSnippet code={RUN_CMD} class={classes!(class::TERMINAL, sockel::class::GROW)} />
@@ -186,14 +191,23 @@ pub fn Home() -> Html {
                         <Card gap={Gap::Tight} inset={Inset::Compact}>
                             <strong>{ "wolo.toml" }</strong>
                             <p class={class::MUTED}>
-                                { "Optional TOML configuration passed with " }<code>{ "--config" }</code>{ "." }
+                                { "Optional TOML file (defaults to " }
+                                <code>{ "/etc/wolo/config.toml" }</code>
+                                { ", or pass " }<code>{ "--config" }</code>
+                                { ") for the bind address, extra hosts, MAC addresses, display names, or hosts to hide." }
                             </p>
                             <CodeSnippet code={CONFIG_TOML} class={class::TERMINAL} />
                         </Card>
                         <Card gap={Gap::Tight} inset={Inset::Compact}>
                             <strong>{ "home.md" }</strong>
                             <p class={class::MUTED}>
-                                { "Custom landing page passed with " }<code>{ "--home" }</code>{ " and reloaded live." }
+                                { "Optional Markdown file for the root page (defaults to " }
+                                <code>{ "/etc/wolo/home.md" }</code>
+                                { ", or pass " }<code>{ "--home" }</code>
+                                { "). Supports a " }<code>{ "#" }</code>
+                                { " title, plain text, and " }
+                                <code>{ "* [Label](url)" }</code>
+                                { " links; edits show up on refresh." }
                             </p>
                             <CodeSnippet code={HOME_MD} class={class::TERMINAL} />
                         </Card>
@@ -216,11 +230,15 @@ pub fn Home() -> Html {
                     <p class={class::MUTED}>
                         { "Set " }<code>{ "WOLO_INSTALL_DIR" }</code>{ " to install elsewhere, or " }
                         <code>{ "WOLO_VERSION" }</code>
-                        { " to a release tag to pin one. Fedora RPM packages are also available on the " }
+                        { " to pin a release tag. Update a script install later with " }
+                        <code>{ "wolo update" }</code>
+                        { ". Fedora RPM packages (with a systemd service unit) are on the " }
                         <a href={format!("{GITHUB}/releases")}>{ "releases" }</a>
-                        { " page." }
+                        { " page and update with " }
+                        <code>{ "sudo dnf upgrade wolo" }</code>
+                        { "." }
                     </p>
-                    <p>{ "Or build it from source with cargo:" }</p>
+                    <p>{ "Or build from source on Linux with Cargo (Rust 1.91+):" }</p>
                     <Cluster nowrap=true class={class::COMMAND}>
                         <CodeSnippet code={FROM_SOURCE} class={classes!(class::TERMINAL, sockel::class::GROW)} />
                         <CopyButton text={FROM_SOURCE} />
