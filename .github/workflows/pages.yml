@@ -26,7 +26,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: site
-      - uses: udoprog/actions@trug
+      # trug from git main until a release has `[style]` and pkg:sockel.
+      - run: cargo install --locked --git https://github.com/udoprog/trug trug
       - run: trug build -c site/Trug.toml --release --locked --public-url /wolo/
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5

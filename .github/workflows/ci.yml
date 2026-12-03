@@ -49,3 +49,14 @@ jobs:
       with:
         components: rustfmt
     - run: cargo fmt --check --all
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    # trug from git main until a release has `[style]` and pkg:sockel.
+    - run: cargo install --locked --git https://github.com/udoprog/trug trug
+    - run: trug check -c site/Trug.toml --locked

@@ -10,3 +10,7 @@ ignore = ["target", "dist"]
 package = "reinstallme-trug"
 version = "0.1"
 config = { name = "wolo", repo = "udoprog/wolo", platforms = ["x86_64-linux"], version = "any", windows = "none", os_note = "wolo requires Linux" }
+
+[style]
+classes = "src/style.rs"
+prefix = "site-"
