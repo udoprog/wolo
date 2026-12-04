@@ -57,6 +57,5 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: wasm32-unknown-unknown
-    # trug from git main until a release has `[style]` and pkg:sockel.
-    - run: cargo install --locked --git https://github.com/udoprog/trug trug
+    - uses: udoprog/actions@trug
     - run: trug check -c site/Trug.toml --locked
