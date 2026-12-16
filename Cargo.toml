@@ -17,7 +17,6 @@ exclude = ["/site"]
 [dependencies]
 lib = { path = "lib" }
 
-anyhow = "1.0.100"
 axum = "0.8.7"
 axum-extra = { version = "0.12.2", features = ["form"] }
 base64 = "0.23.1"
@@ -38,6 +37,7 @@ rand = "0.10.3"
 toml = "1.1.8"
 slab = "0.4.11"
 reinstallme = { version = "0.1.0", features = ["reinstall"] }
+because = "0.2.2"
 
 [workspace]
 resolver = "3"

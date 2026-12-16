@@ -5,7 +5,6 @@ use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
 use tokio::sync::RwLock;
 use tokio::task::{self, JoinError, JoinHandle};
 use uuid::Uuid;

@@ -6,13 +6,14 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::{Context, Error};
+use because::Context;
 use lib::{Buffer, Outcome, Pinger, Response};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
+use crate::error::{Error, Message};
 use crate::host_name_cache::{CacheNameResult, HostNameCache};
 use crate::hosts;
 
@@ -147,7 +148,7 @@ struct PingerService {
 }
 
 impl PingerService {
-    async fn ping(&mut self, address: IpAddr) -> Result<Option<u64>, Error> {
+    async fn ping(&mut self, address: IpAddr) -> Result<Option<u64>, lib::Error> {
         match address {
             IpAddr::V4(ip) => {
                 pub fn is_unicast(addr: &Ipv4Addr) -> bool {
@@ -193,14 +194,14 @@ impl PingerService {
     async fn wait_for_result(&mut self) -> Result<(Response, PingKind, u64), Error> {
         let (response, kind, b) = tokio::select! {
             r = self.v4.recv(&mut self.b1) => {
-                (r?, PingKind::V4, &self.b1)
+                (r.context(Message::ReceivingPing)?, PingKind::V4, &self.b1)
             }
             r = self.v6.recv(&mut self.b2) => {
-                (r?, PingKind::V6, &self.b2)
+                (r.context(Message::ReceivingPing)?, PingKind::V6, &self.b2)
             }
         };
 
-        let bytes = *b.read::<[u8; 8]>().context("reading response payload")?;
+        let bytes = *b.read::<[u8; 8]>().context(Message::ReadingPayload)?;
         let id = u64::from_be_bytes(bytes);
         Ok((response, kind, id))
     }
@@ -208,8 +209,8 @@ impl PingerService {
 
 pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> {
     let mut service = PingerService {
-        v4: Pinger::v4()?,
-        v6: Pinger::v6()?,
+        v4: Pinger::v4().context(Message::CreatingPinger(PingKind::V4))?,
+        v6: Pinger::v6().context(Message::CreatingPinger(PingKind::V6))?,
         b1: Buffer::new(),
         b2: Buffer::new(),
         id: 0u64,
@@ -274,8 +275,8 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                     continue;
                 };
 
-                let (id, result) = result.context("domain task panicked")?;
-                let new = result.context("domain lookup failed")?;
+                let (id, result) = result.context(Message::DomainTask)?;
+                let new = result.context(Message::DomainLookup)?;
 
                 if let Some(old) = domains.get(&id) && *new == **old {
                     continue;

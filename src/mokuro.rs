@@ -5,11 +5,13 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use because::Context as _;
 use serde::Serialize;
 use tokio::fs;
 
 use crate::Error;
 use crate::config::Config;
+use crate::error::Message;
 use crate::utils::Templates;
 
 #[derive(Clone)]
@@ -42,9 +44,10 @@ async fn list_all(State(S { templates, config }): State<S>) -> Result<Html<Strin
     let mut links = Vec::new();
 
     for (n, m) in config.mokuro.iter().enumerate() {
-        let mut d = fs::read_dir(&m.path).await?;
+        let reading = || Message::Reading(m.path.clone());
+        let mut d = fs::read_dir(&m.path).await.with_context(reading)?;
 
-        while let Some(d) = d.next_entry().await? {
+        while let Some(d) = d.next_entry().await.with_context(reading)? {
             let d = d.path();
 
             let Some(file_name) = d.file_name().and_then(|s| s.to_str()) else {
@@ -80,9 +83,11 @@ async fn list_one(
             break 'done;
         };
 
-        let mut d = fs::read_dir(config.path.join(&group)).await?;
+        let path = config.path.join(&group);
+        let reading = || Message::Reading(path.clone());
+        let mut d = fs::read_dir(&path).await.with_context(reading)?;
 
-        while let Some(d) = d.next_entry().await? {
+        while let Some(d) = d.next_entry().await.with_context(reading)? {
             let d = d.path();
 
             if !matches!(d.extension().and_then(|s| s.to_str()), Some("html")) {
@@ -119,7 +124,7 @@ async fn load(
     p.push(&name);
     p.set_extension("html");
 
-    let bytes = fs::read(&p).await?;
+    let bytes = fs::read(&p).await.with_context(|| Message::Reading(p))?;
     Ok(Html(bytes))
 }
 
@@ -140,6 +145,6 @@ async fn static_file(
     }
 
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
-    let bytes = fs::read(&p).await?;
+    let bytes = fs::read(&p).await.with_context(|| Message::Reading(p))?;
     Ok(([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response())
 }

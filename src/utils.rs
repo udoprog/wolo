@@ -2,7 +2,7 @@ use core::str;
 
 use std::sync::Arc;
 
-use anyhow::Error;
+use because::Context;
 use minijinja::Environment;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::Serde;
@@ -10,6 +10,7 @@ use relative_path::RelativePath;
 use serde::Serialize;
 
 use crate::embed;
+use crate::error::{Message, Result};
 
 /// Handler for templates.
 #[derive(Clone)]
@@ -19,14 +20,15 @@ pub(crate) struct Templates {
 
 impl Templates {
     /// Render a template by name.
-    pub(crate) fn render(&self, name: &str, context: impl Serialize) -> Result<String, Error> {
-        let template = self.env.get_template(name)?;
-        let rendered = template.render(Serde(context))?;
-        Ok(rendered)
+    pub(crate) fn render(&self, name: &str, context: impl Serialize) -> Result<String> {
+        self.env
+            .get_template(name)
+            .and_then(|template| template.render(Serde(context)))
+            .with_context(|| Message::RenderingTemplate(name.to_owned()))
     }
 }
 
-pub(crate) fn load_templates() -> Result<Templates, Error> {
+pub(crate) fn load_templates() -> Result<Templates, minijinja::Error> {
     let mut env = Environment::new();
     env.set_syntax(
         SyntaxConfig::builder()

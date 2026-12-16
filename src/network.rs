@@ -4,18 +4,19 @@ use core::time::Duration;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{OriginalUri, Query, State};
 use axum::http::uri::Builder;
 use axum::response::{Html, Redirect};
 use axum::routing::{get, post};
 use axum_extra::extract::Form;
+use because::Context;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::embed::Base64;
+use crate::error::{Message, Result};
 use crate::hosts;
 use crate::ping_loop;
 use crate::showcase;
@@ -44,7 +45,7 @@ pub(super) async fn router(
     let home = home.build().await;
     let socket = BroadcastSocket::bind()
         .await
-        .context("binding broadcast socket")?;
+        .context(Message::BindingBroadcastSocket)?;
 
     let router = Router::new()
         .route("/", get(entry))
@@ -303,11 +304,14 @@ async fn wake(
     };
 
     let builder = Builder::from(uri).path_and_query(format!("{prefix}?woke={}", host.id));
-    let uri = builder.build()?;
+    let uri = builder.build().context(Message::BuildingRedirect)?;
 
     for mac in &host.macs {
         let packet = MagicPacket::new(*mac);
-        socket.send(&packet).await?;
+        socket
+            .send(&packet)
+            .await
+            .context(Message::SendingWakePacket)?;
     }
 
     let redirect = format!("{uri}#host-{}", host.id);

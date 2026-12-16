@@ -129,27 +129,31 @@
 
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::env;
+use std::error::Error as _;
+use std::iter;
 use std::net::ToSocketAddrs;
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use because::Context;
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::task;
 
 use crate::config::Config;
+use crate::error::{Message, Result};
 use crate::utils::Templates;
 
 mod config;
 mod embed;
+mod error;
 mod home;
 mod host_name_cache;
 mod hosts;
@@ -239,7 +243,7 @@ async fn main() -> ExitCode {
     if let Err(err) = inner().await {
         tracing::error!("Error: {err}");
 
-        for e in err.chain().skip(1) {
+        for e in iter::successors(err.source(), |&e| e.source()) {
             tracing::error!("Caused by: {e}");
         }
 
@@ -250,7 +254,7 @@ async fn main() -> ExitCode {
 }
 
 async fn inner() -> Result<()> {
-    let templates = crate::utils::load_templates().context("templates")?;
+    let templates = crate::utils::load_templates().context(Message::Templates)?;
 
     let opts = match Opts::try_parse() {
         Ok(opts) => opts,
@@ -273,7 +277,7 @@ async fn inner() -> Result<()> {
 
         config
             .add_from_path(path, &d)
-            .with_context(|| path.display().to_string())?;
+            .with_context(|| Message::Config(path.clone()))?;
 
         for error in d.into_errors() {
             tracing::error!("{}: {error}", path.display());
@@ -286,19 +290,16 @@ async fn inner() -> Result<()> {
     }
 
     if has_errors {
-        return Err(anyhow!("Configuration had errors"));
-    }
-
-    fn to_socket_addr(bind: &str) -> Result<SocketAddr> {
-        if let Some(address) = bind.to_socket_addrs()?.next() {
-            return Ok(address);
-        }
-
-        Err(anyhow!("no addresses found for {bind}"))
+        return Err(Message::ConfigurationErrors.into());
     }
 
     let bind = match opts.bind.as_deref().or(config.bind.as_deref()) {
-        Some(s) => to_socket_addr(s).context("parsing bind address")?,
+        Some(s) => s
+            .to_socket_addrs()
+            .context(Message::ParsingBindAddress)?
+            .next()
+            .with_context(|| Message::NoAddresses(s.to_owned()))
+            .context(Message::ParsingBindAddress)?,
         None => DEFAULT_BIND,
     };
 
@@ -362,32 +363,31 @@ async fn inner() -> Result<()> {
         .nest("/mokuro", mokuro)
         .fallback(get(static_handler));
 
-    let listener = if let Some(listener) =
-        try_listener_from_env("LISTEN_FDS").context("setting up listen fd")?
-    {
-        tracing::info!("received socket through LISTEN_FDS");
-        listener
-    } else {
-        let listener = TcpListener::bind(&bind)
-            .await
-            .context("binding to address")?;
+    let listener =
+        if let Some(listener) = try_listener_from_env("LISTEN_FDS").context(Message::ListenFd)? {
+            tracing::info!("received socket through LISTEN_FDS");
+            listener
+        } else {
+            let listener = TcpListener::bind(&bind)
+                .await
+                .context(Message::BindingAddress)?;
 
-        let addr = listener.local_addr()?;
-        tracing::info!("Listening on http://{addr}");
-        listener
-    };
+            let addr = listener.local_addr().context(Message::LocalAddress)?;
+            tracing::info!("Listening on http://{addr}");
+            listener
+        };
 
     tokio::select! {
         result = pinger_handle => {
-            result?.context("pinger")?;
+            result.context(Message::Pinger)?.context(Message::Pinger)?;
             tracing::info!("pinger task exited");
         }
         result = hosts_handle => {
-            result.context("hosts")?;
+            result.context(Message::Hosts)?;
             tracing::info!("hosts task exited");
         }
         result = axum::serve(listener, app) => {
-            result.context("server")?;
+            result.context(Message::Server)?;
             tracing::warn!("server exited");
         }
     }
@@ -406,7 +406,7 @@ fn try_listener_from_env(env: &'static str) -> Result<Option<TcpListener>> {
         return Ok(None);
     };
 
-    let listen_fd: i32 = listen_fds.parse().with_context(|| anyhow!("parse {env}"))?;
+    let listen_fd: i32 = listen_fds.parse().with_context(|| Message::ParseEnv(env))?;
 
     if listen_fd < 1 {
         return Ok(None);
@@ -415,12 +415,14 @@ fn try_listener_from_env(env: &'static str) -> Result<Option<TcpListener>> {
     // NB: This is currently broken since what's passed in is a single connected
     // peer, not a listening socket.
     let listener = unsafe { std::net::TcpListener::from_raw_fd(listen_fd) };
-    listener.set_nonblocking(true).context("set nonblocking")?;
-    let listener = TcpListener::from_std(listener).context("converting to tcp listener")?;
+    listener
+        .set_nonblocking(true)
+        .context(Message::SetNonblocking)?;
+    let listener = TcpListener::from_std(listener).context(Message::ConvertingListener)?;
     Ok(Some(listener))
 }
 
-// Make our own error that wraps `anyhow::Error`.
+// Make our own error that wraps `error::Error`.
 struct Error {
     kind: ErrorKind,
 }
@@ -435,16 +437,13 @@ impl Error {
 
 enum ErrorKind {
     NotFound,
-    Other(anyhow::Error),
+    Other(error::Error),
 }
 
-impl<E> From<E> for Error
-where
-    E: Into<anyhow::Error>,
-{
-    fn from(err: E) -> Self {
+impl From<error::Error> for Error {
+    fn from(err: error::Error) -> Self {
         Self {
-            kind: ErrorKind::Other(err.into()),
+            kind: ErrorKind::Other(err),
         }
     }
 }
@@ -454,11 +453,15 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self.kind {
             ErrorKind::NotFound => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
-            ErrorKind::Other(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Something went wrong: {err}"),
-            )
-                .into_response(),
+            ErrorKind::Other(err) => {
+                // Only respond with the cause, since messages can name local paths.
+                let body = match err.source() {
+                    Some(cause) => format!("Something went wrong: {cause}"),
+                    None => format!("Something went wrong: {err}"),
+                };
+
+                (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+            }
         }
     }
 }

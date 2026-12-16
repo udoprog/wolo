@@ -7,9 +7,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use because::Context;
 use macaddr::MacAddr6;
 use toml::Value;
+
+use crate::error::{Message, Result};
 
 trait TakeFlexible
 where
@@ -139,7 +141,7 @@ impl Config {
             return Ok(());
         };
 
-        let value: Value = toml::from_slice(&bytes).context("failed to parse config file")?;
+        let value: Value = toml::from_slice(&bytes).context(Message::ParsingConfig)?;
         let mut parser = Parser::new(value, diag);
 
         if let Some(bind) = parser.take("bind") {
