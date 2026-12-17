@@ -619,13 +619,23 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sockel"
-version = "0.23.1"
+version = "0.24.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7e85798bcc2753f4c46559cf56ef389da56ff028ed7e22cb06c93a3c0f78bc"
+checksum = "0f5cc8beb3754566623e9293a56952a78c5c5098ba4b456353146b8b9d1f3a66"
 dependencies = [
  "js-sys",
+ "sockel-core",
  "wasm-bindgen",
  "web-sys",
+ "yew",
+]
+
+[[package]]
+name = "sockel-core"
+version = "0.24.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4baca691c0429b466d23bbd70f009c7e5da271b819cf116b69b7b00713269650"
+dependencies = [
  "yew",
 ]
 

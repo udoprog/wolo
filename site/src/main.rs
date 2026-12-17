@@ -13,9 +13,18 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
-use sockel::{Cluster, Gap, Justify};
+use sockel::{BrandLogo, Cluster, Gap, Justify};
 
 use route::Route;
+
+/// GitHub's logo, beside a label which names it.
+pub fn github_logo() -> Html {
+    html! {
+        <BrandLogo src={class::Icon::GitHubInvertocatBlack.url()}
+            dark={class::Icon::GitHubInvertocatWhite.url()}
+            alt="" />
+    }
+}
 
 fn current_route() -> Route {
     let hash = web_sys::window()
@@ -86,14 +95,14 @@ fn App() -> Html {
                         <a href="#screenshots" class={class::BAR_LINK}>{ "Screenshots" }</a>
                         <a href="#config" class={class::BAR_LINK}>{ "Configuration" }</a>
                         <a href="#install" class={class::BAR_LINK}>{ "Install" }</a>
-                        <a href={GITHUB} class={class::BAR_LINK}>{ "GitHub" }</a>
+                        <a href={GITHUB} class={class::BAR_LINK}>{ github_logo() }{ " GitHub" }</a>
                     </Cluster>
                 </Cluster>
             </header>
             <home::Home />
             <footer class={class::FOOTER}>
                 <Cluster gap={Gap::Loose} justify={Justify::Center}>
-                    <a href={GITHUB}>{ "GitHub" }</a>
+                    <a href={GITHUB}>{ github_logo() }{ " GitHub" }</a>
                     <a href={format!("{GITHUB}/releases")}>{ "Releases" }</a>
                     <span>{ "MIT or Apache-2.0" }</span>
                 </Cluster>
