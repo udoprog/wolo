@@ -20,8 +20,8 @@ use route::Route;
 /// GitHub's logo, beside a label which names it.
 pub fn github_logo() -> Html {
     html! {
-        <BrandLogo src={class::Icon::GitHubInvertocatBlack.url()}
-            dark={class::Icon::GitHubInvertocatWhite.url()}
+        <BrandLogo src={class::Icon::GithubInvertocatBlack.url()}
+            dark={class::Icon::GithubInvertocatWhite.url()}
             alt="" />
     }
 }
