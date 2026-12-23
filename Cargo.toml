@@ -17,27 +17,27 @@ exclude = ["/site"]
 [dependencies]
 lib = { path = "lib" }
 
-axum = "0.8.7"
-axum-extra = { version = "0.12.2", features = ["form"] }
+axum = "0.8.9"
+axum-extra = { version = "0.12.7", features = ["form"] }
 base64 = "0.23.1"
-clap = { version = "4.5.53", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 macaddr = { version = "1.0.1", features = ["serde"] }
-mime = "0.3.17"
+mime = "0.3.18"
 mime_guess = "2.0.5"
-rust-embed = "8.9.0"
-serde = { version = "1.0.228", features = ["derive"] }
-tokio = { version = "1.53.3", features = ["full"] }
-tracing = "0.1.41"
-tracing-subscriber = "0.3.20"
-minijinja = { version = "3.0.4", features = ["serde"] }
-relative-path = "2.0.1"
-twox-hash = { version = "2.1.2", features = ["xxhash3_128"] }
-uuid = { version = "1.18.1", features = ["serde"] }
-rand = "0.10.3"
-toml = "1.1.8"
-slab = "0.4.11"
-reinstallme = { version = "0.1.0", features = ["reinstall"] }
-because = "0.2.2"
+rust-embed = "8.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.55.0", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+minijinja = { version = "3.1.0", features = ["serde"] }
+relative-path = "2.1.0"
+twox-hash = { version = "2.1.5", features = ["xxhash3_128"] }
+uuid = { version = "1.30.0", features = ["serde"] }
+rand = "0.10.5"
+toml = "1.2.3"
+slab = "0.4.12"
+reinstallme = { version = "0.1.4", features = ["reinstall"] }
+because = "0.2.3"
 
 [workspace]
 resolver = "3"

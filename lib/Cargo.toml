@@ -5,11 +5,11 @@ rust-version = "1.91"
 publish = false
 
 [dependencies]
-libc = "0.2.177"
-tokio = { version = "1.53.3", features = ["net"] }
-tracing = "0.1.43"
+libc = "0.2.192"
+tokio = { version = "1.55.0", features = ["net"] }
+tracing = "0.1.45"
 
 [dev-dependencies]
-anyhow = "1.0.100"
-clap = { version = "4.5.53", features = ["derive"] }
-tracing-subscriber = "0.3.22"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+tracing-subscriber = "0.3.24"
