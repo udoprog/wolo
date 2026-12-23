@@ -1,6 +1,6 @@
 kick = "1.0"
-lib_badges = ["-crates.io", "+discord"]
-readme_badges = ["-crates.io", "+discord"]
+lib_badges = ["-crates.io", "-docs.rs", "+discord"]
+readme_badges = ["-crates.io", "-docs.rs", "+discord"]
 
 [[version]]
 paths = ["rpm/*.spec"]

@@ -5,7 +5,6 @@ authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.91"
 description = "A lightweight rust service to do basic network monitoring."
-documentation = "https://docs.rs/wolo"
 readme = "README.md"
 homepage = "https://udoprog.github.io/wolo/"
 repository = "https://github.com/udoprog/wolo"

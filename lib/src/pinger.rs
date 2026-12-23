@@ -52,9 +52,9 @@ struct ErrorPayload {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Outcome {
-    /// Unknown V4 outcome.
+    /// The type of an ICMPv4 message.
     V4(icmp::v4::Type),
-    /// Unknown V6 outcome.
+    /// The type of an ICMPv6 message.
     V6(icmp::v6::Type),
 }
 
@@ -156,7 +156,7 @@ impl Pinger {
 
     /// Send a ping.
     ///
-    /// To receive the response, call [`recv`].
+    /// To receive the response, call [`recv`](Self::recv).
     pub async fn ping(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
         match dest {
             IpAddr::V4(..) => self.ping_v4(buf, dest, data).await,
@@ -312,7 +312,9 @@ impl Pinger {
         }
     }
 
-    /// Receive an ICMP error message.
+    /// Receive the response to a ping, or an ICMP error sent in reply to one.
+    ///
+    /// The remaining bytes of `buf` are the payload the ping was sent with.
     pub async fn recv(&self, buf: &mut Buffer) -> Result<Response, Error> {
         const INTEREST: Interest = Interest::READABLE
             .add(Interest::ERROR)

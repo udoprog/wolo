@@ -1,7 +1,7 @@
 # wolo
 
-This is the landing page for your wolo installation. Please edit it by copying
-it from the README.md and specify an alternative path using the --home option.
+This is the landing page for your wolo installation. To replace it, write your
+own to /etc/wolo/home.md or pass its path with --home.
 
 * [Network](/network)
-* [Github](https://github.com/udoprog/wolo)
+* [GitHub](https://github.com/udoprog/wolo)

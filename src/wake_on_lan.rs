@@ -17,8 +17,7 @@ pub struct BroadcastSocket {
 }
 
 impl BroadcastSocket {
-    /// Creates a new UDP socket bound to `from` that can send broadcast
-    /// messages.
+    /// Creates a new UDP socket that can send broadcast messages.
     pub async fn bind() -> io::Result<Self> {
         let socket = UdpSocket::bind(FROM).await?;
         socket.set_broadcast(true)?;
