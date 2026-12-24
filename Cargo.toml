@@ -38,6 +38,9 @@ slab = "0.4.12"
 reinstallme = { version = "0.1.4", features = ["reinstall"] }
 because = "0.2.3"
 
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+
 [workspace]
 resolver = "3"
 members = ["lib"]
