@@ -1,18 +1,23 @@
 use core::time::Duration;
-use std::collections::{BTreeSet, HashMap, btree_set};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_set};
+use std::io;
+use std::mem;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::str::SplitAsciiWhitespace;
 use std::sync::Arc;
 
 use macaddr::MacAddr6;
-use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::fs;
 use tokio::sync::{RwLock, RwLockReadGuard};
 use tokio::time;
 use twox_hash::xxhash3_128;
 use uuid::Uuid;
 
 use crate::config::Config;
+
+/// Files read by default, which are not required to exist.
+const DEFAULT_PATHS: [&str; 2] = ["/etc/ethers", "/etc/hosts"];
 
 /// Builder for the host monitoring state.
 pub struct Builder {
@@ -52,11 +57,13 @@ struct Inner {
 }
 
 /// Representation of a host on the network.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Host {
     pub id: Uuid,
     pub names: BTreeSet<String>,
     pub macs: BTreeSet<MacAddr6>,
+    /// Addresses listed for the host in hosts files.
+    pub addresses: BTreeSet<IpAddr>,
     pub preferred_name: Option<String>,
     pub ignore: bool,
 }
@@ -76,6 +83,8 @@ impl Host {
     pub fn build_id(&mut self) {
         const NAME: u8 = 0x01;
         const MAC: u8 = 0x02;
+        const V4: u8 = 0x03;
+        const V6: u8 = 0x04;
 
         let mut hasher = xxhash3_128::Hasher::default();
 
@@ -95,7 +104,32 @@ impl Host {
             hasher.write(mac.as_bytes());
         }
 
+        let bytes = (self.addresses.len() as u64).to_be_bytes();
+        hasher.write(&bytes);
+
+        for address in &self.addresses {
+            match address {
+                IpAddr::V4(ip) => {
+                    hasher.write(&[V4]);
+                    hasher.write(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    hasher.write(&[V6]);
+                    hasher.write(&ip.octets());
+                }
+            }
+        }
+
         self.id = Uuid::from_u128(hasher.finish_128());
+    }
+
+    /// Merge another host into this one, whose preferred name wins.
+    fn merge(&mut self, other: Host) {
+        self.names.extend(other.names);
+        self.macs.extend(other.macs);
+        self.addresses.extend(other.addresses);
+        self.preferred_name = self.preferred_name.take().or(other.preferred_name);
+        self.ignore |= other.ignore;
     }
 }
 
@@ -134,236 +168,363 @@ impl State {
     }
 }
 
+/// Split a file into the words of each line, without comments.
+///
+/// Lines which are not valid UTF-8 outside of their comment are skipped.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = SplitAsciiWhitespace<'_>> {
+    bytes.split(|b| *b == b'\n').filter_map(|line| {
+        let line = line.split(|b| *b == b'#').next()?;
+        Some(str::from_utf8(line).ok()?.split_ascii_whitespace())
+    })
+}
+
+/// Parse the contents of an ethers file.
+fn parse_ethers(bytes: &[u8]) -> impl Iterator<Item = Host> {
+    lines(bytes).filter_map(|mut words| {
+        let mac = words.next()?.parse::<MacAddr6>().ok()?;
+        let names = words.map(str::to_owned).collect::<BTreeSet<_>>();
+
+        if names.is_empty() {
+            return None;
+        }
+
+        Some(Host {
+            names,
+            macs: BTreeSet::from([mac]),
+            ..Host::default()
+        })
+    })
+}
+
+/// Parse the contents of a hosts file.
+fn parse_hosts(bytes: &[u8]) -> impl Iterator<Item = Host> {
+    lines(bytes).filter_map(|mut words| {
+        let ip = words.next()?.parse::<IpAddr>().ok()?;
+
+        if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
+            return None;
+        }
+
+        let names = words.map(str::to_owned).collect::<BTreeSet<_>>();
+
+        if names.is_empty() {
+            return None;
+        }
+
+        Some(Host {
+            names,
+            addresses: BTreeSet::from([ip]),
+            ..Host::default()
+        })
+    })
+}
+
 #[derive(Default)]
 struct Reader {
-    line: String,
+    /// Paths which could not be read the last time they were tried.
+    unreadable: HashSet<PathBuf>,
 }
 
 impl Reader {
-    /// Read an ethers file from the given path.
-    async fn read_ethers(&mut self, path: &Path) -> Vec<(MacAddr6, String)> {
-        let Ok(f) = File::open(path).await else {
-            return Vec::new();
-        };
-
-        let mut reader = BufReader::new(f);
-        let mut ethers = Vec::new();
-
-        loop {
-            self.line.clear();
-
-            let Ok(n) = reader.read_line(&mut self.line).await else {
-                break;
-            };
-
-            if n == 0 {
-                break;
+    /// Read the given path, treating a file which cannot be read as empty.
+    async fn read(&mut self, path: &Path) -> Vec<u8> {
+        match fs::read(path).await {
+            Ok(bytes) => {
+                self.unreadable.remove(path);
+                bytes
             }
+            Err(error) => {
+                if self.should_report(path, error.kind()) {
+                    tracing::warn!("{}: Could not read file: {error}", path.display());
+                }
 
-            let line = self.line.trim();
-
-            let Some((mac, name)) = line.split_once(' ') else {
-                continue;
-            };
-
-            let Ok(mac) = mac.parse::<MacAddr6>() else {
-                continue;
-            };
-
-            let name = name.trim();
-            ethers.push((mac, name.to_owned()));
+                Vec::new()
+            }
         }
-
-        ethers
     }
 
-    /// Read a hosts file from the given path.
-    async fn read_hosts(&mut self, path: &Path) -> Vec<String> {
-        let Ok(f) = File::open(path).await else {
-            return Vec::new();
-        };
-
-        let mut reader = BufReader::new(f);
-        let mut hosts = Vec::new();
-
-        loop {
-            self.line.clear();
-
-            let Ok(n) = reader.read_line(&mut self.line).await else {
-                break;
-            };
-
-            if n == 0 {
-                break;
-            }
-
-            let line = self.line.trim();
-
-            if line.starts_with('#') {
-                continue;
-            }
-
-            let Some((ip, names)) = line.split_once(' ') else {
-                continue;
-            };
-
-            let Ok(ip) = ip.parse::<IpAddr>() else {
-                continue;
-            };
-
-            if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
-                continue;
-            }
-
-            for name in names.split_ascii_whitespace() {
-                hosts.push(name.to_owned());
-            }
+    /// Record that a path could not be read, returning `true` if this is news.
+    fn should_report(&mut self, path: &Path, kind: io::ErrorKind) -> bool {
+        if kind == io::ErrorKind::NotFound && DEFAULT_PATHS.iter().any(|p| path == Path::new(p)) {
+            return false;
         }
 
-        hosts
+        self.unreadable.insert(path.to_owned())
     }
 }
 
-struct Service {
-    by_mac: HashMap<MacAddr6, usize>,
-    by_name: HashMap<String, usize>,
-    reader: Reader,
+/// Collects hosts, joining those which share a name or a MAC address.
+#[derive(Default)]
+struct Collector {
+    hosts: BTreeMap<u64, Host>,
+    by_mac: HashMap<MacAddr6, u64>,
+    by_name: HashMap<String, u64>,
+    next: u64,
 }
 
-impl Service {
-    fn add_from_config(&mut self, hosts: &mut Vec<Host>, config: &Config) {
+impl Collector {
+    fn add_from_config(&mut self, config: &Config) {
         for h in &config.hosts {
-            self.add(
-                hosts,
-                h.macs.iter().copied(),
-                &h.names,
-                h.preferred_name.as_deref(),
-                h.ignore,
-            );
-        }
-    }
-
-    fn add(
-        &mut self,
-        hosts: &mut Vec<Host>,
-        macs: impl IntoIterator<Item = MacAddr6> + Clone,
-        names: impl IntoIterator<Item: AsRef<str>> + Clone,
-        preferred_name: Option<&str>,
-        ignore: bool,
-    ) {
-        let mut indexes = BTreeSet::new();
-
-        // Try to find existing indexes first.
-        for mac in macs.clone() {
-            indexes.extend(self.by_mac.get(&mac).copied());
-        }
-
-        for name in names.clone() {
-            indexes.extend(self.by_name.get(name.as_ref()).copied());
-        }
-
-        if indexes.is_empty() {
-            let index = hosts.len();
-
-            hosts.push(Host {
-                names: names
-                    .clone()
-                    .into_iter()
-                    .map(|n| n.as_ref().to_owned())
-                    .collect(),
-                macs: macs.clone().into_iter().collect(),
-                preferred_name: preferred_name.map(|n| n.to_owned()),
-                id: Uuid::nil(),
-                ignore,
+            self.add(Host {
+                names: h.names.clone(),
+                macs: h.macs.clone(),
+                preferred_name: h.preferred_name.clone(),
+                ignore: h.ignore,
+                ..Host::default()
             });
-
-            indexes.insert(index);
-        } else {
-            for &index in &indexes {
-                let host = &mut hosts[index];
-                host.macs.extend(macs.clone());
-                host.names
-                    .extend(names.clone().into_iter().map(|n| n.as_ref().to_owned()));
-                host.preferred_name = preferred_name
-                    .map(|n| n.to_owned())
-                    .or(host.preferred_name.take());
-                host.ignore = ignore || host.ignore;
-            }
-        }
-
-        for mac in macs {
-            for &index in &indexes {
-                self.by_mac.insert(mac, index);
-            }
-        }
-
-        for name in names {
-            for &index in &indexes {
-                self.by_name.insert(name.as_ref().to_owned(), index);
-            }
         }
     }
-}
 
-/// Spawn the host monitoring task.
-pub async fn spawn(state: State, config: Arc<Config>) {
-    let mut hosts = Vec::new();
+    /// Add a host, merging it with every host it has a name or MAC address in
+    /// common with.
+    fn add(&mut self, mut host: Host) {
+        let mut matches = BTreeSet::new();
 
-    let mut service = Service {
-        by_mac: HashMap::new(),
-        by_name: HashMap::new(),
-        reader: Reader::default(),
-    };
+        matches.extend(host.macs.iter().filter_map(|m| self.by_mac.get(m)).copied());
+        matches.extend(
+            host.names
+                .iter()
+                .filter_map(|n| self.by_name.get(n))
+                .copied(),
+        );
 
-    loop {
-        hosts.clear();
-
-        service.by_mac.clear();
-        service.by_name.clear();
-
-        for path in &state.inner.ether_paths {
-            let ethers = service.reader.read_ethers(path).await;
-
-            for (mac, name) in ethers {
-                service.add(&mut hosts, [mac], [name.as_str()], None, false);
+        for key in matches {
+            if let Some(existing) = self.hosts.remove(&key) {
+                host.merge(existing);
             }
         }
 
-        for path in &state.inner.host_paths {
-            let found = service.reader.read_hosts(path).await;
+        let key = self.next;
+        self.next = self.next.wrapping_add(1);
 
-            for name in found {
-                service.add(&mut hosts, [], [name.as_str()], None, false);
-            }
+        for &mac in &host.macs {
+            self.by_mac.insert(mac, key);
         }
 
-        service.add_from_config(&mut hosts, &config);
+        for name in &host.names {
+            self.by_name.insert(name.clone(), key);
+        }
 
-        hosts.retain(|h| !h.ignore);
+        self.hosts.insert(key, host);
+    }
+
+    /// Take the collected hosts which are not ignored, ordered by their id.
+    fn take(&mut self) -> Vec<Host> {
+        let mut hosts = mem::take(self)
+            .hosts
+            .into_values()
+            .filter(|h| !h.ignore)
+            .collect::<Vec<_>>();
 
         for host in &mut hosts {
             host.build_id();
         }
 
         hosts.sort_by_key(|h| h.id);
+        hosts
+    }
+}
 
-        let existing = state.inner.hosts.read().await;
+/// Spawn the host monitoring task.
+pub async fn spawn(state: State, config: Arc<Config>) {
+    let mut reader = Reader::default();
+    let mut collector = Collector::default();
 
-        'done: {
-            if existing.len() == hosts.len()
-                && existing.iter().zip(&hosts).all(|(a, b)| a.id == b.id)
-            {
-                hosts.clear();
-                break 'done;
+    loop {
+        for path in &state.inner.ether_paths {
+            for host in parse_ethers(&reader.read(path).await) {
+                collector.add(host);
             }
+        }
 
-            tracing::info!("Updated hosts");
+        for path in &state.inner.host_paths {
+            for host in parse_hosts(&reader.read(path).await) {
+                collector.add(host);
+            }
+        }
 
-            drop(existing);
-            let mut write = state.inner.hosts.write().await;
-            *write = hosts.drain(..).collect();
+        collector.add_from_config(&config);
+
+        let hosts = collector.take();
+
+        let changed = {
+            let existing = state.inner.hosts.read().await;
+            !existing.iter().map(|h| h.id).eq(hosts.iter().map(|h| h.id))
         };
 
+        if changed {
+            tracing::info!("Updated hosts");
+            *state.inner.hosts.write().await = hosts;
+        }
+
         time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAC1: &str = "00:11:22:33:44:01";
+    const MAC2: &str = "00:11:22:33:44:02";
+
+    fn collect(ethers: &[u8], hosts: &[u8]) -> Vec<Host> {
+        let mut collector = Collector::default();
+        parse_ethers(ethers).for_each(|h| collector.add(h));
+        parse_hosts(hosts).for_each(|h| collector.add(h));
+        collector.take()
+    }
+
+    fn names(host: &Host) -> Vec<&str> {
+        host.names.iter().map(String::as_str).collect()
+    }
+
+    fn all_names(hosts: &[Host]) -> BTreeSet<Vec<&str>> {
+        hosts.iter().map(names).collect()
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn mac(s: &str) -> MacAddr6 {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn words_are_separated_by_any_whitespace() {
+        let hosts =
+            parse_hosts(b"10.0.0.1\tone\r\n  10.0.0.2 \t two\ttwo.lan  \n").collect::<Vec<_>>();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(names(&hosts[0]), ["one"]);
+        assert_eq!(hosts[0].addresses, BTreeSet::from([ip("10.0.0.1")]));
+        assert_eq!(names(&hosts[1]), ["two", "two.lan"]);
+
+        let ethers = parse_ethers(b"00:11:22:33:44:01\tone\n").collect::<Vec<_>>();
+        assert_eq!(ethers.len(), 1);
+        assert_eq!(names(&ethers[0]), ["one"]);
+        assert_eq!(ethers[0].macs, BTreeSet::from([mac(MAC1)]));
+    }
+
+    #[test]
+    fn comments_are_not_names() {
+        let hosts =
+            parse_hosts(b"# 10.0.0.1 no\n10.0.0.2 one two # trailing note\n10.0.0.3 three#x\n")
+                .collect::<Vec<_>>();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(names(&hosts[0]), ["one", "two"]);
+        assert_eq!(names(&hosts[1]), ["three"]);
+
+        let ethers = parse_ethers(b"#00:11:22:33:44:01 no\n00:11:22:33:44:02 two # note\n")
+            .collect::<Vec<_>>();
+        assert_eq!(ethers.len(), 1);
+        assert_eq!(names(&ethers[0]), ["two"]);
+    }
+
+    #[test]
+    fn lines_without_a_usable_address_or_name_are_skipped() {
+        let text =
+            b"\n10.0.0.1\n10.0.0.1 # one\nbad one\n127.0.0.1 a\n::1 b\n0.0.0.0 c\nff02::1 d\n";
+        assert_eq!(parse_hosts(text).count(), 0);
+        assert_eq!(parse_ethers(b"\n00:11:22:33:44:01\nbad one\n").count(), 0);
+    }
+
+    #[test]
+    fn invalid_utf8_only_skips_its_own_line() {
+        let hosts =
+            parse_hosts(b"10.0.0.1 one\n10.0.0.2 \xff\n10.0.0.3 three # \xff\n10.0.0.4 four")
+                .collect::<Vec<_>>();
+        assert_eq!(
+            all_names(&hosts),
+            BTreeSet::from([vec!["one"], vec!["three"], vec!["four"]])
+        );
+
+        let ethers = parse_ethers(b"00:11:22:33:44:01 \xff\n00:11:22:33:44:02 two\n");
+        assert_eq!(ethers.count(), 1);
+    }
+
+    #[test]
+    fn aliases_are_one_host() {
+        let hosts = collect(b"00:11:22:33:44:01 two\n", b"10.0.0.2 one two\n");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(names(&hosts[0]), ["one", "two"]);
+        assert_eq!(hosts[0].macs, BTreeSet::from([mac(MAC1)]));
+        assert_eq!(hosts[0].addresses, BTreeSet::from([ip("10.0.0.2")]));
+    }
+
+    #[test]
+    fn a_name_on_several_lines_has_all_their_addresses() {
+        let hosts = collect(b"", b"10.0.0.1 one\nfd00::1 one\n");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts[0].addresses,
+            BTreeSet::from([ip("10.0.0.1"), ip("fd00::1")])
+        );
+    }
+
+    #[test]
+    fn a_shared_address_does_not_join_hosts() {
+        let hosts = collect(b"", b"10.0.0.1 one\n10.0.0.1 two\n");
+        assert_eq!(
+            all_names(&hosts),
+            BTreeSet::from([vec!["one"], vec!["two"]])
+        );
+    }
+
+    #[test]
+    fn an_entry_matching_several_hosts_merges_them() {
+        let ethers = b"00:11:22:33:44:01 one\n00:11:22:33:44:02 two\n";
+        // The last line only matches through a name of a merged host.
+        let hosts = collect(ethers, b"10.0.0.1 one two\n10.0.0.2 two three\n");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(names(&hosts[0]), ["one", "three", "two"]);
+        assert_eq!(hosts[0].macs, BTreeSet::from([mac(MAC1), mac(MAC2)]));
+        assert_eq!(
+            hosts[0].addresses,
+            BTreeSet::from([ip("10.0.0.1"), ip("10.0.0.2")])
+        );
+    }
+
+    #[test]
+    fn merging_keeps_the_latest_preferred_name_and_ignore() {
+        let host = |name: &str, preferred: Option<&str>, ignore| Host {
+            names: BTreeSet::from([name.to_owned()]),
+            preferred_name: preferred.map(str::to_owned),
+            ignore,
+            ..Host::default()
+        };
+
+        let mut collector = Collector::default();
+        collector.add(host("one", Some("old"), false));
+        collector.add(host("one", Some("new"), false));
+        collector.add(host("one", None, false));
+        let hosts = collector.take();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].preferred_name.as_deref(), Some("new"));
+
+        collector.add(host("one", None, true));
+        collector.add(host("one", None, false));
+        assert!(collector.take().is_empty());
+    }
+
+    #[test]
+    fn id_covers_addresses() {
+        let id = |text: &[u8]| collect(b"", text)[0].id;
+        assert_eq!(id(b"10.0.0.1 one"), id(b"10.0.0.1\tone # note"));
+        assert_ne!(id(b"10.0.0.1 one"), id(b"10.0.0.2 one"));
+        assert_ne!(id(b"10.0.0.1 one"), id(b"10.0.0.1 one\nfd00::1 one"));
+    }
+
+    #[test]
+    fn unreadable_files_are_reported_once() {
+        let mut reader = Reader::default();
+        let custom = Path::new("/custom/hosts");
+        let default = Path::new("/etc/hosts");
+
+        assert!(reader.should_report(custom, io::ErrorKind::NotFound));
+        assert!(!reader.should_report(custom, io::ErrorKind::NotFound));
+        assert!(!reader.should_report(default, io::ErrorKind::NotFound));
+        assert!(reader.should_report(default, io::ErrorKind::PermissionDenied));
+        assert!(!reader.should_report(default, io::ErrorKind::PermissionDenied));
     }
 }

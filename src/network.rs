@@ -371,6 +371,7 @@ mod tests {
             id,
             names: BTreeSet::from(["example".to_owned()]),
             macs: BTreeSet::new(),
+            addresses: BTreeSet::new(),
             preferred_name: None,
             ignore: false,
         };

@@ -77,8 +77,9 @@
 //!
 //! wolo reads configuration from several sources:
 //!
-//! * By default it reads `/etc/hosts` for hostnames to monitor. Pass
-//!   `--hosts <path>` (repeatable) to use other hosts files instead.
+//! * By default it reads `/etc/hosts` for hostnames to monitor. Both the listed
+//!   addresses and those the names resolve to are pinged. Pass `--hosts <path>`
+//!   (repeatable) to use other hosts files instead.
 //! * By default it reads `/etc/ethers` to pair hostnames with MAC addresses.
 //!   Pass `--ethers <path>` (repeatable) to use other ethers files instead.
 //! * By default it reads `/etc/wolo/config.toml` if present. Pass
@@ -218,6 +219,9 @@ struct Opts {
     #[clap(long, default_value = "/etc/ethers")]
     ethers: Vec<PathBuf>,
     /// Path to load hosts files from. By default this is `/etc/hosts`.
+    ///
+    /// Both the addresses listed for a host and those its names resolve to are
+    /// pinged.
     ///
     /// The files specified in here will be monitored for changes and reloaded
     /// if needed.

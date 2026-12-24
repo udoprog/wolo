@@ -1,6 +1,7 @@
 use core::net::IpAddr;
 use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
+use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,28 +41,12 @@ impl HostNameCache {
 
         let names = host.names.clone();
 
+        let addresses = host.addresses.clone();
+
         let handle = task::spawn_blocking(move || {
-            let mut errors = Vec::new();
-            let mut results = BTreeSet::new();
-
-            for name in names {
-                match (name.as_str(), 0).to_socket_addrs() {
-                    Err(error) => {
-                        errors.push(NameError {
-                            name,
-                            error: format!("{error}"),
-                        });
-                        continue;
-                    }
-                    Ok(result) => {
-                        for addr in result {
-                            results.insert(addr.ip());
-                        }
-                    }
-                }
-            }
-
-            (errors, results.into_iter().collect())
+            resolve(names, addresses, |name| {
+                Ok((name, 0).to_socket_addrs()?.map(|addr| addr.ip()).collect())
+            })
         });
 
         HostNameCacheLookup {
@@ -82,6 +67,34 @@ impl HostNameCache {
         let mut map = self.map.write().await;
         map.retain(move |_, entry| now.saturating_duration_since(entry.last) <= DURATION);
     }
+}
+
+/// Look up every name, adding what they resolve to to the listed addresses.
+///
+/// Names which fail to resolve are only errors if no address is listed.
+fn resolve(
+    names: BTreeSet<String>,
+    listed: BTreeSet<IpAddr>,
+    lookup: impl Fn(&str) -> io::Result<Vec<IpAddr>>,
+) -> (Vec<NameError>, Vec<IpAddr>) {
+    let has_listed = !listed.is_empty();
+    let mut errors = Vec::new();
+    let mut addresses = listed;
+
+    for name in names {
+        match lookup(&name) {
+            Ok(found) => addresses.extend(found),
+            Err(error) if has_listed => {
+                tracing::debug!("{name}: Using listed addresses: {error}");
+            }
+            Err(error) => errors.push(NameError {
+                name,
+                error: format!("{error}"),
+            }),
+        }
+    }
+
+    (errors, addresses.into_iter().collect())
 }
 
 /// A result from a cache name lookup.
@@ -144,4 +157,50 @@ enum InnerKind {
 struct HostNameEntry {
     results: Arc<CacheNameResult>,
     last: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(name: &str) -> io::Result<Vec<IpAddr>> {
+        match name {
+            "known" => Ok(vec![ip("10.0.0.1"), ip("fd00::1")]),
+            _ => Err(io::Error::other("unknown name")),
+        }
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn run(names: &[&str], listed: &[&str]) -> (Vec<NameError>, Vec<IpAddr>) {
+        resolve(
+            names.iter().map(|&n| n.to_owned()).collect(),
+            listed.iter().map(|&a| ip(a)).collect(),
+            lookup,
+        )
+    }
+
+    #[test]
+    fn listed_addresses_join_resolved_ones_without_duplicates() {
+        let (errors, addresses) = run(&["known"], &["10.0.0.1", "10.0.0.2"]);
+        assert!(errors.is_empty());
+        assert_eq!(addresses, [ip("10.0.0.1"), ip("10.0.0.2"), ip("fd00::1")]);
+    }
+
+    #[test]
+    fn unresolved_name_with_a_listed_address_is_no_error() {
+        let (errors, addresses) = run(&["unknown"], &["10.0.0.2"]);
+        assert!(errors.is_empty());
+        assert_eq!(addresses, [ip("10.0.0.2")]);
+    }
+
+    #[test]
+    fn unresolved_name_without_a_listed_address_is_an_error() {
+        let (errors, addresses) = run(&["known", "unknown"], &[]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].name, "unknown");
+        assert_eq!(addresses, [ip("10.0.0.1"), ip("fd00::1")]);
+    }
 }
