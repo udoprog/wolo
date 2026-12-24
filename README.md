@@ -61,6 +61,11 @@ Pinging without root needs the group of the user running wolo to be within the
 `net.ipv4.ping_group_range` sysctl, which systemd-based distributions set to
 include everyone. If it is not, wolo exits with an error.
 
+The systemd service in the RPM runs as an unprivileged user of its own, not
+as root, so the files it serves and its configuration must be readable by
+everyone. For files under `/home`, every directory on the way must be
+accessible to everyone as well.
+
 <br>
 
 ## Updating

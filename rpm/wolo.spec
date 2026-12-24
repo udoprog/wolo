@@ -18,7 +18,7 @@ A simple networking utility in Rust.
 %autosetup
 
 %build
-cargo build --release
+cargo build --release --locked
 
 %install
 install -Dm755 target/release/wolo %{buildroot}%{_bindir}/wolo

@@ -9,7 +9,7 @@ on:
     - cron: '49 1 * * 1'
 
 concurrency:
-  group: $-$
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

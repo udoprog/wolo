@@ -1,5 +1,4 @@
 /target
-/Cargo.lock
 /ethers
 /dist/
 /wolo.toml
