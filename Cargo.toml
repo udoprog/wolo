@@ -42,7 +42,17 @@ percent-encoding = "2.3.2"
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
 
+[lints]
+workspace = true
+
 [workspace]
 resolver = "3"
 members = ["lib"]
 exclude = [".kanban", "site"]
+
+[workspace.lints.clippy]
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+string_slice = "warn"
+unwrap_used = "warn"
