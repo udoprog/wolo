@@ -261,7 +261,11 @@ fn duration(d: Duration) -> impl fmt::Display {
             }
 
             if secs > 0 {
-                return write!(f, "{}s", secs);
+                write!(f, "{}s", secs)?;
+            }
+
+            if self.0.as_secs() > 0 {
+                return Ok(());
             }
 
             let nanos = self.0.subsec_nanos();
@@ -388,5 +392,18 @@ mod tests {
         assert_eq!(micros(1_000), "1ms");
         assert_eq!(micros(999_999), "999ms");
         assert_eq!(micros(1_500_000), "1s");
+    }
+
+    #[test]
+    fn durations_leave_out_units_which_are_zero() {
+        let secs = |n| duration(Duration::from_secs(n)).to_string();
+        assert_eq!(secs(59), "59s");
+        assert_eq!(secs(60), "1m");
+        assert_eq!(secs(61), "1m1s");
+        assert_eq!(secs(3_600), "1H");
+        assert_eq!(secs(3_601), "1H1s");
+        assert_eq!(secs(86_400), "1d");
+        assert_eq!(secs(2 * 86_400 + 3 * 3_600 + 4 * 60 + 5), "2d3H4m5s");
+        assert_eq!(duration(Duration::from_millis(60_500)).to_string(), "1m");
     }
 }

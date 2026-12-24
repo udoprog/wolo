@@ -273,26 +273,17 @@ impl<'a> Parser<'a> {
                 let mut iter = values.into_iter().enumerate();
 
                 let it = iter::from_fn(|| {
-                    let (index, value) = iter.next()?;
-                    self.diag.index(index);
+                    loop {
+                        let (index, value) = iter.next()?;
+                        self.diag.index(index);
 
-                    let value = match value {
-                        Value::String(value) => match value.parse::<T>() {
-                            Ok(value) => Some(value),
-                            Err(error) => {
-                                self.diag.error(format_args!("{error}"));
-                                None
-                            }
-                        },
-                        other => {
-                            self.diag
-                                .error(format_args!("expected string, found {}", other.type_str()));
-                            None
-                        }
-                    };
+                        // This leaves the index when it is done.
+                        let Some(value) = Parser::new(value, self.diag).parse() else {
+                            continue;
+                        };
 
-                    self.diag.pop();
-                    value
+                        return Some(value);
+                    }
                 });
 
                 U::from_iter(it)
@@ -557,6 +548,19 @@ mod tests {
         assert_eq!(
             errors("[hosts]\na = 1"),
             [".hosts.a: unexpected value of type integer"]
+        );
+    }
+
+    #[test]
+    fn errors_name_every_bad_entry() {
+        assert_eq!(
+            errors("home = [1, \"a.md\", true]\nhosts = [1, \"a\", {}]"),
+            [
+                ".home[0]: expected string, found integer",
+                ".home[2]: expected string, found boolean",
+                ".hosts[0]: expected string, found integer",
+                ".hosts[2]: expected string, found table",
+            ]
         );
     }
 
