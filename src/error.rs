@@ -22,6 +22,8 @@ pub(crate) enum Message {
     RenderingTemplate(String),
     #[message("{0}")]
     Config(PathBuf),
+    #[message("failed to read config file")]
+    ReadingConfig,
     #[message("failed to parse config file")]
     ParsingConfig,
     #[message("Configuration had errors")]
@@ -34,6 +36,8 @@ pub(crate) enum Message {
     ListenFd,
     #[message("parse {0}")]
     ParseEnv(&'static str),
+    #[message("expected one socket, but {0} were passed")]
+    TooManyListenFds(u32),
     #[message("set nonblocking")]
     SetNonblocking,
     #[message("converting to tcp listener")]

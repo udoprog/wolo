@@ -82,8 +82,8 @@
 //! * By default it reads `/etc/ethers` to pair hostnames with MAC addresses.
 //!   Pass `--ethers <path>` (repeatable) to use other ethers files instead.
 //! * By default it reads `/etc/wolo/config.toml` if present. Pass
-//!   `--config <path>` (repeatable) to load other optional TOML configuration
-//!   files.
+//!   `--config <path>` (repeatable) to load other TOML configuration files
+//!   instead, which must exist.
 //!
 //! Configuration files use TOML in this format:
 //!
@@ -133,11 +133,12 @@
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::env;
 use std::error::Error as _;
+use std::ffi::OsStr;
 use std::iter;
 use std::net::ToSocketAddrs;
-use std::os::fd::FromRawFd;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::os::fd::{FromRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::{self, ExitCode};
 use std::sync::Arc;
 
 use axum::Router;
@@ -150,7 +151,7 @@ use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::task;
 
-use crate::config::Config;
+use crate::config::{Config, Missing};
 use crate::error::{Message, Result};
 use crate::utils::Templates;
 
@@ -168,6 +169,7 @@ mod update;
 mod utils;
 mod wake_on_lan;
 
+const DEFAULT_CONFIG: &str = "/etc/wolo/config.toml";
 const DEFAULT_BIND: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3000));
 
 /// Path to load links from.
@@ -196,8 +198,9 @@ impl IntoResponse for StaticFile {
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Opts {
-    /// Path to load configuration files from.
-    #[clap(long, default_value = "/etc/wolo/config.toml")]
+    /// Path to load configuration files from. By default this is
+    /// `/etc/wolo/config.toml`, if it exists.
+    #[clap(long)]
     config: Vec<PathBuf>,
     /// Address and port to bind the server to. Defaults to `127.0.0.1:3000`.
     #[clap(long)]
@@ -243,7 +246,16 @@ enum Command {
 async fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
 
-    if let Err(err) = inner().await {
+    let opts = match Opts::try_parse() {
+        Ok(opts) => opts,
+        Err(error) => {
+            // The output might be a closed pipe, which leaves nowhere to report it.
+            _ = error.print();
+            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+        }
+    };
+
+    if let Err(err) = inner(opts).await {
         tracing::error!("Error: {err}");
 
         for e in iter::successors(err.source(), |&e| e.source()) {
@@ -256,16 +268,8 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn inner() -> Result<()> {
+async fn inner(opts: Opts) -> Result<()> {
     let templates = crate::utils::load_templates().context(Message::Templates)?;
-
-    let opts = match Opts::try_parse() {
-        Ok(opts) => opts,
-        Err(error) => {
-            print!("{error}");
-            return Ok(());
-        }
-    };
 
     if let Some(Command::Update) = opts.command {
         return update::run().await;
@@ -275,12 +279,21 @@ async fn inner() -> Result<()> {
 
     let mut has_errors = false;
 
-    for path in &opts.config {
+    let config_paths = if opts.config.is_empty() {
+        vec![(Path::new(DEFAULT_CONFIG), Missing::Ignore)]
+    } else {
+        opts.config
+            .iter()
+            .map(|path| (path.as_path(), Missing::Error))
+            .collect()
+    };
+
+    for (path, missing) in config_paths {
         let d = config::Diagnostics::new();
 
         config
-            .add_from_path(path, &d)
-            .with_context(|| Message::Config(path.clone()))?;
+            .add_from_path(path, missing, &d)
+            .with_context(|| Message::Config(path.to_owned()))?;
 
         for error in d.into_errors() {
             tracing::error!("{}: {error}", path.display());
@@ -366,19 +379,18 @@ async fn inner() -> Result<()> {
         .nest("/mokuro", mokuro)
         .fallback(get(static_handler));
 
-    let listener =
-        if let Some(listener) = try_listener_from_env("LISTEN_FDS").context(Message::ListenFd)? {
-            tracing::info!("received socket through LISTEN_FDS");
-            listener
-        } else {
-            let listener = TcpListener::bind(&bind)
-                .await
-                .context(Message::BindingAddress)?;
+    let listener = if let Some(listener) = try_listener_from_env().context(Message::ListenFd)? {
+        tracing::info!("Received socket through LISTEN_FDS");
+        listener
+    } else {
+        let listener = TcpListener::bind(&bind)
+            .await
+            .context(Message::BindingAddress)?;
 
-            let addr = listener.local_addr().context(Message::LocalAddress)?;
-            tracing::info!("Listening on http://{addr}");
-            listener
-        };
+        let addr = listener.local_addr().context(Message::LocalAddress)?;
+        tracing::info!("Listening on http://{addr}");
+        listener
+    };
 
     tokio::select! {
         result = pinger_handle => {
@@ -398,31 +410,66 @@ async fn inner() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn try_listen_fds() -> Result<Option<TcpListener>> {
-    Ok(None)
-}
+/// Take over the listening socket passed by systemd, if there is one.
+fn try_listener_from_env() -> Result<Option<TcpListener>> {
+    let listen_pid = env::var_os("LISTEN_PID");
+    let listen_fds = env::var_os("LISTEN_FDS");
 
-#[cfg(unix)]
-fn try_listener_from_env(env: &'static str) -> Result<Option<TcpListener>> {
-    let Ok(listen_fds) = env::var(env) else {
+    let fd = listen_fd(
+        listen_pid.as_deref().map(OsStr::to_string_lossy).as_deref(),
+        listen_fds.as_deref().map(OsStr::to_string_lossy).as_deref(),
+        process::id(),
+    )?;
+
+    let Some(fd) = fd else {
         return Ok(None);
     };
 
-    let listen_fd: i32 = listen_fds.parse().with_context(|| Message::ParseEnv(env))?;
-
-    if listen_fd < 1 {
-        return Ok(None);
-    }
-
-    // NB: This is currently broken since what's passed in is a single connected
-    // peer, not a listening socket.
-    let listener = unsafe { std::net::TcpListener::from_raw_fd(listen_fd) };
+    // SAFETY: `LISTEN_PID` names this process, so the service manager opened
+    // this descriptor for it. Nothing else in the process uses it, and this is
+    // only called once, so the listener is its sole owner.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
     listener
         .set_nonblocking(true)
         .context(Message::SetNonblocking)?;
     let listener = TcpListener::from_std(listener).context(Message::ConvertingListener)?;
     Ok(Some(listener))
+}
+
+/// Choose the descriptor to listen on from the values of `LISTEN_PID` and
+/// `LISTEN_FDS`, as described in `sd_listen_fds(3)`.
+///
+/// `LISTEN_FDS` is the number of descriptors passed, the first of which is
+/// always 3. They are only meant for the process named by `LISTEN_PID`, since
+/// child processes inherit the variables.
+fn listen_fd(
+    listen_pid: Option<&str>,
+    listen_fds: Option<&str>,
+    pid: u32,
+) -> Result<Option<RawFd>> {
+    const LISTEN_FDS_START: RawFd = 3;
+
+    let (Some(listen_pid), Some(listen_fds)) = (listen_pid, listen_fds) else {
+        return Ok(None);
+    };
+
+    let listen_pid = listen_pid
+        .parse::<u32>()
+        .context(Message::ParseEnv("LISTEN_PID"))?;
+
+    if listen_pid != pid {
+        return Ok(None);
+    }
+
+    let count = listen_fds
+        .parse::<u32>()
+        .context(Message::ParseEnv("LISTEN_FDS"))?;
+
+    match count {
+        0 => Ok(None),
+        1 => Ok(Some(LISTEN_FDS_START)),
+        count => Err(Message::TooManyListenFds(count).into()),
+    }
 }
 
 // Make our own error that wraps `error::Error`.
@@ -482,4 +529,54 @@ async fn root(
 
 async fn static_handler(uri: Uri) -> impl IntoResponse {
     StaticFile(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_fd_starts_at_three() {
+        assert_eq!(listen_fd(Some("42"), Some("1"), 42).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn listen_fd_without_sockets() {
+        assert_eq!(listen_fd(None, None, 42).unwrap(), None);
+        assert_eq!(listen_fd(Some("42"), None, 42).unwrap(), None);
+        assert_eq!(listen_fd(Some("42"), Some("0"), 42).unwrap(), None);
+    }
+
+    #[test]
+    fn listen_fd_for_another_process() {
+        assert_eq!(listen_fd(None, Some("1"), 42).unwrap(), None);
+        assert_eq!(listen_fd(Some("41"), Some("1"), 42).unwrap(), None);
+        assert_eq!(listen_fd(Some("41"), Some("2"), 42).unwrap(), None);
+    }
+
+    #[test]
+    fn listen_fd_refuses_several_sockets() {
+        let error = listen_fd(Some("42"), Some("2"), 42).unwrap_err();
+        assert_eq!(error.to_string(), "expected one socket, but 2 were passed");
+    }
+
+    #[test]
+    fn listen_fd_refuses_bad_values() {
+        let error = listen_fd(Some("self"), Some("1"), 42).unwrap_err();
+        assert_eq!(error.to_string(), "parse LISTEN_PID");
+
+        let error = listen_fd(Some("42"), Some("-1"), 42).unwrap_err();
+        assert_eq!(error.to_string(), "parse LISTEN_FDS");
+    }
+
+    #[test]
+    fn bad_arguments_exit_with_failure() {
+        let error = Opts::try_parse_from(["wolo", "--nope"]).err().unwrap();
+        assert!(error.use_stderr());
+        assert_eq!(error.exit_code(), 2);
+
+        let error = Opts::try_parse_from(["wolo", "--help"]).err().unwrap();
+        assert!(!error.use_stderr());
+        assert_eq!(error.exit_code(), 0);
+    }
 }

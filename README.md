@@ -85,8 +85,8 @@ wolo reads configuration from several sources:
 * By default it reads `/etc/ethers` to pair hostnames with MAC addresses.
   Pass `--ethers <path>` (repeatable) to use other ethers files instead.
 * By default it reads `/etc/wolo/config.toml` if present. Pass
-  `--config <path>` (repeatable) to load other optional TOML configuration
-  files.
+  `--config <path>` (repeatable) to load other TOML configuration files
+  instead, which must exist.
 
 Configuration files use TOML in this format:
 

@@ -5,6 +5,7 @@ use core::{fmt, iter};
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use because::Context;
@@ -20,6 +21,13 @@ where
     fn take_table(key: &str, value: Parser<'_>) -> Option<Self>;
 
     fn take_value(hosts: Parser<'_>) -> Option<Self>;
+}
+
+/// What to do when a configuration file does not exist.
+#[derive(Clone, Copy)]
+pub enum Missing {
+    Ignore,
+    Error,
 }
 
 /// Loaded configuration file.
@@ -136,19 +144,30 @@ impl Config {
     }
 
     /// Add to configuration from the given path.
-    pub fn add_from_path(&mut self, path: &Path, diag: &Diagnostics) -> Result<()> {
-        let Ok(bytes) = fs::read(path) else {
-            return Ok(());
+    pub fn add_from_path(
+        &mut self,
+        path: &Path,
+        missing: Missing,
+        diag: &Diagnostics,
+    ) -> Result<()> {
+        let bytes = match (fs::read(path), missing) {
+            (Err(error), Missing::Ignore) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            (result, _) => result.context(Message::ReadingConfig)?,
         };
 
-        let value: Value = toml::from_slice(&bytes).context(Message::ParsingConfig)?;
+        self.add_from_slice(&bytes, diag)
+    }
+
+    fn add_from_slice(&mut self, bytes: &[u8], diag: &Diagnostics) -> Result<()> {
+        let value: Value = toml::from_slice(bytes).context(Message::ParsingConfig)?;
         let mut parser = Parser::new(value, diag);
 
         if let Some(bind) = parser.take("bind") {
             self.bind = Some(bind);
         }
 
-        self.home = parser.take_iter("home");
+        self.home
+            .extend(parser.take_iter::<PathBuf, Vec<_>>("home"));
 
         for host in parser.take_flexible::<HostConfig, Vec<_>>("hosts") {
             self.add_host(host);
@@ -468,5 +487,73 @@ impl Diagnostics {
 
         _ = write!(error, "{}", message);
         this.errors.push(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(files: &[&str]) -> Config {
+        let mut config = Config::default();
+
+        for file in files {
+            let diag = Diagnostics::new();
+            config.add_from_slice(file.as_bytes(), &diag).unwrap();
+            assert_eq!(diag.into_errors(), Vec::<String>::new());
+        }
+
+        config
+    }
+
+    #[test]
+    fn later_config_keeps_earlier_keys() {
+        let config = load(&[
+            r#"
+            bind = "localhost:3000"
+            home = "a.md"
+            hosts = ["a"]
+            mokuro = ["/a"]
+            "#,
+            "",
+        ]);
+
+        assert_eq!(config.bind.as_deref(), Some("localhost:3000"));
+        assert_eq!(config.home, [PathBuf::from("a.md")]);
+        assert_eq!(config.hosts.len(), 1);
+        assert_eq!(config.mokuro.len(), 1);
+    }
+
+    #[test]
+    fn later_config_adds_to_earlier() {
+        let config = load(&[
+            r#"
+            bind = "localhost:3000"
+            home = "a.md"
+            "#,
+            r#"
+            bind = "localhost:4000"
+            home = ["b.md", "c.md"]
+            "#,
+        ]);
+
+        assert_eq!(config.bind.as_deref(), Some("localhost:4000"));
+        assert_eq!(config.home, ["a.md", "b.md", "c.md"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn missing_config_is_only_ignored_when_optional() {
+        let path = Path::new("/nonexistent/wolo/config.toml");
+        let diag = Diagnostics::new();
+
+        Config::default()
+            .add_from_path(path, Missing::Ignore, &diag)
+            .unwrap();
+
+        let error = Config::default()
+            .add_from_path(path, Missing::Error, &diag)
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to read config file");
     }
 }
