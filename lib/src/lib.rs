@@ -11,4 +11,3 @@ mod buf;
 pub use self::buf::Buffer;
 
 pub mod icmp;
-mod ip;

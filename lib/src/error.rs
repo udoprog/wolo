@@ -1,4 +1,3 @@
-use core::ffi::c_int;
 use core::fmt;
 
 use std::io;
@@ -48,8 +47,6 @@ pub(super) enum ErrorKind {
     SetRecvErr(io::Error),
     SetPacketInfo(io::Error),
     BufferTooSmall { actual: usize, needed: usize },
-    IpVersionMismatch { actual: u8, expected: u8 },
-    ProtocolMismatch { actual: c_int, expected: c_int },
     RecvMissingDestinationAddress,
     RecvErrorMissingOutcome,
 }
@@ -69,15 +66,6 @@ impl fmt::Display for ErrorKind {
             Self::SetPacketInfo(..) => write!(f, "Failed to set socket packet info option"),
             Self::BufferTooSmall { actual, needed } => {
                 write!(f, "Buffer {actual} too small for read up to byte {needed}")
-            }
-            Self::IpVersionMismatch { actual, expected } => {
-                write!(f, "IP version mismatch: expected {expected}, got {actual}")
-            }
-            Self::ProtocolMismatch { actual, expected } => {
-                write!(
-                    f,
-                    "IP protocol mismatch: expected {expected:?}, got {actual:?}"
-                )
             }
             Self::RecvMissingDestinationAddress => {
                 write!(f, "Received ICMP message is missing destination address")

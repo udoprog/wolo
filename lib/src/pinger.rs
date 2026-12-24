@@ -1,6 +1,6 @@
 use core::ffi::{c_int, c_void};
 use core::fmt;
-use core::mem::{MaybeUninit, size_of, zeroed};
+use core::mem::{size_of, zeroed};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::ptr;
 use core::sync::atomic::AtomicU16;
@@ -16,7 +16,6 @@ use tokio::io::{Interest, Ready};
 use crate::Buffer;
 use crate::error::{Error, ErrorKind};
 use crate::icmp;
-use crate::ip;
 
 /// How many times a call is repeated after failing with an error which might
 /// have been left on the socket by an earlier ping.
@@ -109,7 +108,6 @@ impl fmt::Display for Outcome {
 /// A helper structure for sending and handling pings.
 pub struct Pinger {
     socket: AsyncFd<OwnedFd>,
-    raw_socket: bool,
     seq: AtomicU16,
 }
 
@@ -178,7 +176,6 @@ impl Pinger {
 
         Ok(Self {
             socket,
-            raw_socket: false,
             seq: AtomicU16::new(0),
         })
     }
@@ -270,9 +267,11 @@ impl Pinger {
         unsafe {
             let mut msghdr = zeroed::<libc::msghdr>();
 
+            let uninit = buf.as_uninit_mut();
+
             let mut iov = libc::iovec {
-                iov_base: buf.as_uninit_mut().as_mut_ptr().cast(),
-                iov_len: buf.remaining_mut(),
+                iov_base: uninit.as_mut_ptr().cast(),
+                iov_len: uninit.len(),
             };
 
             msghdr.msg_iov = &mut iov;
@@ -280,8 +279,9 @@ impl Pinger {
 
             let mut control = Buffer::new();
 
-            msghdr.msg_control = control.as_uninit_mut().as_mut_ptr().cast();
-            msghdr.msg_controllen = control.remaining_mut();
+            let uninit = control.as_uninit_mut();
+            msghdr.msg_control = uninit.as_mut_ptr().cast();
+            msghdr.msg_controllen = uninit.len();
 
             let mut sock_addr = zeroed::<libc::sockaddr_storage>();
             msghdr.msg_name = (&mut sock_addr as *mut libc::sockaddr_storage).cast();
@@ -330,14 +330,15 @@ impl Pinger {
 
                         dest.replace(IpAddr::V6(Ipv6Addr::from_octets(data.ipi6_addr.s6_addr)));
                     }
-                    _ => {
-                        println!("unmatched");
+                    (level, ty) => {
+                        tracing::debug!(level, ty, "Unhandled control message");
                     }
                 }
 
                 cur = libc::CMSG_NXTHDR(&msghdr, cmsg);
             }
 
+            // The kernel has written `n` bytes to the start of `uninit`.
             buf.advance(n as usize);
             from_sockaddr(&sock_addr)
         }
@@ -391,14 +392,14 @@ impl Pinger {
                 _ => icmp::v4::checksum(buf.as_bytes()),
             };
 
-            self.decode_response(buf, source.ip(), dest, checksum)
+            Self::decode_response(buf, source.ip(), dest, checksum)
         } else {
             let Some(outcome) = error.outcome else {
                 return Err(Error::new(ErrorKind::RecvErrorMissingOutcome));
             };
 
             // Decode the original response so we can access the payload.
-            _ = self.decode_response(buf, source.ip(), dest, 0)?;
+            _ = Self::decode_response(buf, source.ip(), dest, 0)?;
 
             Ok(Response {
                 outcome,
@@ -414,7 +415,6 @@ impl Pinger {
     }
 
     fn decode_response(
-        &self,
         buf: &mut Buffer,
         source: IpAddr,
         dest: IpAddr,
@@ -428,24 +428,6 @@ impl Pinger {
 
         match source {
             IpAddr::V4(..) => {
-                if self.raw_socket {
-                    let ip = buf.read::<ip::v4::Header>()?;
-
-                    if ip.version() != 4 {
-                        return Err(Error::new(ErrorKind::IpVersionMismatch {
-                            actual: ip.version(),
-                            expected: 4,
-                        }));
-                    }
-
-                    if ip.protocol() != libc::IPPROTO_ICMP {
-                        return Err(Error::new(ErrorKind::ProtocolMismatch {
-                            actual: ip.protocol(),
-                            expected: libc::IPPROTO_ICMP,
-                        }));
-                    }
-                }
-
                 let header = buf.read::<icmp::v4::Header>()?;
 
                 outcome = Outcome::V4(header.ty);
@@ -534,47 +516,41 @@ fn to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         assert!(size_of::<libc::sockaddr_storage>() >= size_of::<libc::sockaddr_in6>());
     }
 
-    // SAFETY: We are initializing the sockaddr structures properly.
+    // SAFETY: All zeroes is a valid `sockaddr_storage`, which is large enough and
+    // aligned for the address of any family.
     unsafe {
-        let mut addr_base = MaybeUninit::<libc::sockaddr_storage>::uninit();
+        let mut storage = zeroed::<libc::sockaddr_storage>();
+        let ptr = &raw mut storage;
 
-        let (addr, addr_len) = match addr {
+        let addr_len = match addr {
             SocketAddr::V4(a) => {
-                addr_base
-                    .as_mut_ptr()
-                    .cast::<libc::sockaddr_in>()
-                    .write(libc::sockaddr_in {
-                        sin_family: libc::AF_INET as libc::sa_family_t,
-                        sin_port: a.port().to_be(),
-                        sin_addr: libc::in_addr {
-                            s_addr: a.ip().to_bits().to_be(),
-                        },
-                        sin_zero: [0; 8],
-                    });
+                ptr.cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: a.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: a.ip().to_bits().to_be(),
+                    },
+                    sin_zero: [0; 8],
+                });
 
-                let addr_len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                (addr_base.assume_init(), addr_len)
+                size_of::<libc::sockaddr_in>()
             }
             SocketAddr::V6(a) => {
-                addr_base
-                    .as_mut_ptr()
-                    .cast::<libc::sockaddr_in6>()
-                    .write(libc::sockaddr_in6 {
-                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                        sin6_port: a.port().to_be(),
-                        sin6_flowinfo: 0,
-                        sin6_addr: libc::in6_addr {
-                            s6_addr: a.ip().octets(),
-                        },
-                        sin6_scope_id: a.scope_id(),
-                    });
+                ptr.cast::<libc::sockaddr_in6>().write(libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: a.port().to_be(),
+                    sin6_flowinfo: 0,
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: a.ip().octets(),
+                    },
+                    sin6_scope_id: a.scope_id(),
+                });
 
-                let addr_len = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-                (addr_base.assume_init(), addr_len)
+                size_of::<libc::sockaddr_in6>()
             }
         };
 
-        (addr, addr_len)
+        (storage, addr_len as libc::socklen_t)
     }
 }
 
@@ -665,6 +641,24 @@ mod tests {
 
     fn errno(code: c_int) -> io::Error {
         io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn socket_addresses_are_fully_initialized() {
+        for addr in ["10.0.0.1:0", "[fd00::1%2]:7"] {
+            let addr = addr.parse::<SocketAddr>().unwrap();
+            let (storage, _) = to_sockaddr(addr);
+
+            // SAFETY: The storage is initialized, which Miri checks here.
+            let bytes = unsafe {
+                (&raw const storage)
+                    .cast::<[u8; size_of::<libc::sockaddr_storage>()]>()
+                    .read()
+            };
+
+            assert!(bytes.iter().any(|&b| b != 0));
+            assert_eq!(unsafe { from_sockaddr(&storage) }.unwrap(), addr);
+        }
     }
 
     #[test]
