@@ -35,6 +35,27 @@ function findNextByClass(node, className) {
     return null;
 }
 
+const NOTICE_DURATION = 5000;
+
+/**
+ * Drop the outcome of a wake request from the address bar, so that it isn't
+ * shown again when the page is reloaded.
+ *
+ * @returns {function(): string} the URL to refresh from, which includes the
+ * outcome until it has been shown for long enough.
+ */
+function takeNotice() {
+    const initial = window.location.href;
+    const until = performance.now() + NOTICE_DURATION;
+
+    const url = new URL(initial);
+    url.searchParams.delete('woke');
+    url.searchParams.delete('error');
+    window.history.replaceState(window.history.state, '', url);
+
+    return () => performance.now() < until ? initial : window.location.href;
+}
+
 document.addEventListener('DOMContentLoaded', function() {
     let options = {
         onNodeAdded: function(node) {
@@ -65,8 +86,10 @@ document.addEventListener('DOMContentLoaded', function() {
         return;
     }
 
+    const refreshUrl = takeNotice();
+
     setInterval(function() {
-        fetch(window.location.href).then(response => {
+        fetch(refreshUrl()).then(response => {
             if (response.status === 200) {
                 return response.text();
             }

@@ -121,6 +121,17 @@ impl State {
             host_paths: Vec::new(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_hosts(hosts: Vec<Host>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                ether_paths: Vec::new(),
+                host_paths: Vec::new(),
+                hosts: RwLock::new(hosts),
+            }),
+        }
+    }
 }
 
 #[derive(Default)]

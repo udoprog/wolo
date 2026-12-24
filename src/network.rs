@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{OriginalUri, Query, State};
+use axum::http::Uri;
 use axum::http::uri::Builder;
 use axum::response::{Html, Redirect};
 use axum::routing::{get, post};
@@ -298,13 +299,11 @@ async fn wake(
     let hosts = hosts.hosts().await;
 
     let Some(host) = hosts.iter().find(|h| h.id == wake.host) else {
-        let redirect = format!("{uri}?error=unknown-host");
-        let redirect = Redirect::to(&redirect);
-        return Ok(redirect);
+        let uri = page_uri(uri, prefix, "error=unknown-host")?;
+        return Ok(Redirect::to(&uri.to_string()));
     };
 
-    let builder = Builder::from(uri).path_and_query(format!("{prefix}?woke={}", host.id));
-    let uri = builder.build().context(Message::BuildingRedirect)?;
+    let uri = page_uri(uri, prefix, &format!("woke={}", host.id))?;
 
     for mac in &host.macs {
         let packet = MagicPacket::new(*mac);
@@ -317,4 +316,66 @@ async fn wake(
     let redirect = format!("{uri}#host-{}", host.id);
     let redirect = Redirect::to(&redirect);
     Ok(redirect)
+}
+
+fn page_uri(uri: Uri, prefix: &str, query: &str) -> Result<Uri> {
+    Builder::from(uri)
+        .path_and_query(format!("{prefix}?{query}"))
+        .build()
+        .context(Message::BuildingRedirect)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use axum::http::header::LOCATION;
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    async fn wake_location(hosts: Vec<hosts::Host>, host: Uuid) -> String {
+        let state = S {
+            prefix: "/network",
+            ping_state: ping_loop::State::new(),
+            templates: crate::utils::load_templates().unwrap(),
+            hosts: hosts::State::with_hosts(hosts),
+            showcase: showcase::new(false),
+            home: home::HomePage::new(),
+            socket: BroadcastSocket::bind().await.unwrap(),
+        };
+
+        let uri = OriginalUri(Uri::from_static("/network/wake"));
+
+        let Ok(redirect) = wake(State(Arc::new(state)), uri, Form(Wake { host })).await else {
+            panic!("expected a redirect");
+        };
+
+        let response = redirect.into_response();
+        let location = response.headers().get(LOCATION).unwrap();
+        location.to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn waking_an_unknown_host_redirects_to_the_page() {
+        let location = wake_location(Vec::new(), Uuid::from_u128(1)).await;
+        assert_eq!(location, "/network?error=unknown-host");
+    }
+
+    #[tokio::test]
+    async fn waking_a_known_host_redirects_to_its_entry() {
+        let id = Uuid::from_u128(1);
+
+        // Without a MAC address, no packet is sent.
+        let host = hosts::Host {
+            id,
+            names: BTreeSet::from(["example".to_owned()]),
+            macs: BTreeSet::new(),
+            preferred_name: None,
+            ignore: false,
+        };
+
+        let location = wake_location(vec![host], id).await;
+        assert_eq!(location, format!("/network?woke={id}#host-{id}"));
+    }
 }
