@@ -8,8 +8,9 @@ use std::str::SplitAsciiWhitespace;
 use std::sync::Arc;
 
 use macaddr::MacAddr6;
-use tokio::fs;
+use terrarium::Filesystem;
 use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::task;
 use tokio::time;
 use twox_hash::xxhash3_128;
 use uuid::Uuid;
@@ -219,16 +220,47 @@ fn parse_hosts(bytes: &[u8]) -> impl Iterator<Item = Host> {
     })
 }
 
-#[derive(Default)]
 struct Reader {
+    fs: Filesystem,
     /// Paths which could not be read the last time they were tried.
     unreadable: HashSet<PathBuf>,
 }
 
 impl Reader {
-    /// Read the given path, treating a file which cannot be read as empty.
-    async fn read(&mut self, path: &Path) -> Vec<u8> {
-        match fs::read(path).await {
+    fn new(fs: Filesystem) -> Self {
+        Self {
+            fs,
+            unreadable: HashSet::new(),
+        }
+    }
+
+    /// Read the given paths in order, treating files which cannot be read as
+    /// empty.
+    async fn read(&mut self, paths: &Arc<[PathBuf]>) -> Vec<Vec<u8>> {
+        let results = task::spawn_blocking({
+            let fs = self.fs.clone();
+            let paths = paths.clone();
+            move || paths.iter().map(|path| fs.read(path)).collect::<Vec<_>>()
+        });
+
+        let results = match results.await {
+            Ok(results) => results,
+            Err(error) => {
+                let error = error.to_string();
+                let failed = |_| Err(io::Error::other(error.as_str()));
+                paths.iter().map(failed).collect()
+            }
+        };
+
+        paths
+            .iter()
+            .zip(results)
+            .map(|(path, result)| self.contents(path, result))
+            .collect()
+    }
+
+    fn contents(&mut self, path: &Path, result: io::Result<Vec<u8>>) -> Vec<u8> {
+        match result {
             Ok(bytes) => {
                 self.unreadable.remove(path);
                 bytes
@@ -326,21 +358,29 @@ impl Collector {
 }
 
 /// Spawn the host monitoring task.
-pub async fn spawn(state: State, config: Arc<Config>) {
-    let mut reader = Reader::default();
+pub async fn spawn(fs: Filesystem, state: State, config: Arc<Config>) {
+    let mut reader = Reader::new(fs);
     let mut collector = Collector::default();
 
+    let Inner {
+        ether_paths,
+        host_paths,
+        ..
+    } = &*state.inner;
+
+    let paths = ether_paths.iter().chain(host_paths).cloned();
+    let paths = paths.collect::<Arc<[_]>>();
+
     loop {
-        for path in &state.inner.ether_paths {
-            for host in parse_ethers(&reader.read(path).await) {
-                collector.add(host);
-            }
+        let files = reader.read(&paths).await;
+        let mut files = files.iter();
+
+        for bytes in files.by_ref().take(ether_paths.len()) {
+            parse_ethers(bytes).for_each(|host| collector.add(host));
         }
 
-        for path in &state.inner.host_paths {
-            for host in parse_hosts(&reader.read(path).await) {
-                collector.add(host);
-            }
+        for bytes in files {
+            parse_hosts(bytes).for_each(|host| collector.add(host));
         }
 
         collector.add_from_config(&config);
@@ -363,6 +403,8 @@ pub async fn spawn(state: State, config: Arc<Config>) {
 
 #[cfg(test)]
 mod tests {
+    use terrarium::Memory;
+
     use super::*;
 
     const MAC1: &str = "00:11:22:33:44:01";
@@ -517,7 +559,7 @@ mod tests {
 
     #[test]
     fn unreadable_files_are_reported_once() {
-        let mut reader = Reader::default();
+        let mut reader = Reader::new(Memory::new().into());
         let custom = Path::new("/custom/hosts");
         let default = Path::new("/etc/hosts");
 
@@ -526,5 +568,25 @@ mod tests {
         assert!(!reader.should_report(default, io::ErrorKind::NotFound));
         assert!(reader.should_report(default, io::ErrorKind::PermissionDenied));
         assert!(!reader.should_report(default, io::ErrorKind::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_empty_until_it_appears() {
+        let memory = Memory::new();
+        memory.put("/ethers", b"ethers").unwrap();
+
+        let mut reader = Reader::new(memory.clone().into());
+        let hosts = Path::new("/hosts");
+        let paths = Arc::from([PathBuf::from("/ethers"), hosts.to_owned()]);
+
+        assert_eq!(reader.read(&paths).await, [&b"ethers"[..], b""]);
+        assert_eq!(reader.unreadable, HashSet::from([hosts.to_owned()]));
+
+        memory.put(hosts, b"hosts").unwrap();
+        assert_eq!(reader.read(&paths).await, [&b"ethers"[..], b"hosts"]);
+        assert!(reader.unreadable.is_empty());
+
+        // Once it has been read, losing it is news again.
+        assert!(reader.should_report(hosts, io::ErrorKind::NotFound));
     }
 }

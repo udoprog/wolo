@@ -1,25 +1,26 @@
-use core::pin::pin;
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use terrarium::Filesystem;
+use tokio::task;
 
 use crate::embed;
 use crate::embed::Base64;
 
 /// Construct a new home handle.
-pub fn new(paths: Vec<PathBuf>) -> Home {
+pub fn new(fs: Filesystem, paths: Vec<PathBuf>) -> Home {
     Home {
+        fs,
         paths: Arc::from(paths),
     }
 }
 
 #[derive(Clone)]
 pub struct Home {
+    fs: Filesystem,
     paths: Arc<[PathBuf]>,
 }
 
@@ -42,20 +43,22 @@ fn parse_link(line: &str) -> Option<Link> {
 impl Home {
     /// Build a home page from the configured path or embedded asset.
     pub async fn build(&self) -> HomePage {
-        let mut home = HomePage::new();
-        let mut count = 0;
+        let this = self.clone();
+
+        match task::spawn_blocking(move || this.read()).await {
+            Ok(Some(home)) => home,
+            Ok(None) | Err(_) => HomePage::embedded(),
+        }
+    }
+
+    /// Read the configured paths, or `None` if none of them can be opened.
+    fn read(&self) -> Option<HomePage> {
+        let mut home = None;
 
         for path in self.paths.iter() {
-            if let Ok(file) = File::open(path).await {
-                count += 1;
-                home.populate(file).await;
+            if let Ok(file) = self.fs.open(path) {
+                home.get_or_insert_with(HomePage::new).populate(file);
             }
-        }
-
-        if count == 0
-            && let Some(asset) = embed::get("home.md")
-        {
-            home.populate(Cursor::new(asset.data.as_ref())).await;
         }
 
         home
@@ -82,15 +85,26 @@ impl HomePage {
         }
     }
 
-    /// Populate the home page from an asynchronous reader.
-    async fn populate(&mut self, reader: impl AsyncRead) {
-        let mut reader = pin!(BufReader::new(reader));
+    /// The page used when none is configured.
+    fn embedded() -> Self {
+        let mut home = Self::new();
+
+        if let Some(asset) = embed::get("home.md") {
+            home.populate(asset.data.as_ref());
+        }
+
+        home
+    }
+
+    /// Populate the home page from a reader.
+    fn populate(&mut self, reader: impl Read) {
+        let mut reader = BufReader::new(reader);
         let mut line = String::new();
 
         loop {
             line.clear();
 
-            let Ok(n) = reader.read_line(&mut line).await else {
+            let Ok(n) = reader.read_line(&mut line) else {
                 break;
             };
 
@@ -122,7 +136,20 @@ impl HomePage {
 
 #[cfg(test)]
 mod tests {
+    use terrarium::Memory;
+
     use super::*;
+
+    async fn build(files: &[(&str, &[u8])], paths: &[&str]) -> HomePage {
+        let memory = Memory::new();
+
+        for (path, bytes) in files {
+            memory.put(path, bytes).unwrap();
+        }
+
+        let paths = paths.iter().map(PathBuf::from).collect();
+        new(memory.into(), paths).build().await
+    }
 
     #[track_caller]
     fn check(line: &str, expected: Option<(&str, &str)>) {
@@ -150,14 +177,57 @@ mod tests {
         check("[A](/a) and more", None);
     }
 
-    #[tokio::test]
-    async fn starred_line_without_a_link_is_text() {
+    #[test]
+    fn starred_line_without_a_link_is_text() {
         let mut page = HomePage::new();
-        page.populate("# Title\n\n* [A](/a)\n* plain\nmore\n".as_bytes())
-            .await;
+        page.populate("# Title\n\n* [A](/a)\n* plain\nmore\n".as_bytes());
 
         assert_eq!(page.title, "Title");
         assert_eq!(page.links.len(), 1);
         assert_eq!(page.text, "* plain\nmore\n");
+    }
+
+    #[tokio::test]
+    async fn files_are_joined_and_missing_ones_skipped() {
+        let page = build(
+            &[
+                ("/a.md", b"# A\none\n* [A](/a)\n"),
+                ("/b.md", b"# B\ntwo\n* [B](/b)\n"),
+            ],
+            &["/a.md", "/missing.md", "/b.md"],
+        )
+        .await;
+
+        assert_eq!(page.title, "B");
+        assert_eq!(page.text, "one\ntwo\n");
+
+        let links = page.links.iter().map(|l| l.href.as_str());
+        assert_eq!(links.collect::<Vec<_>>(), ["/a", "/b"]);
+    }
+
+    #[tokio::test]
+    async fn embedded_page_is_only_used_when_no_file_opens() {
+        let embedded = HomePage::embedded();
+        assert!(!embedded.links.is_empty());
+
+        let page = build(&[], &["/a.md", "/b.md"]).await;
+        assert_eq!(page.title, embedded.title);
+        assert_eq!(page.text, embedded.text);
+        assert_eq!(page.links.len(), embedded.links.len());
+
+        let page = build(&[("/a.md", b"")], &["/a.md", "/b.md"]).await;
+        assert_eq!(page.text, "");
+        assert!(page.links.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_ends_only_its_own_file() {
+        let page = build(
+            &[("/a.md", b"one\n\xff\ntwo\n"), ("/b.md", b"three\n")],
+            &["/a.md", "/b.md"],
+        )
+        .await;
+
+        assert_eq!(page.text, "one\nthree\n");
     }
 }

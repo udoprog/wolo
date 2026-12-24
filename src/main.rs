@@ -174,6 +174,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use because::Context;
 use clap::{Parser, Subcommand};
+use terrarium::Filesystem;
 use tokio::net::TcpListener;
 use tokio::task;
 
@@ -304,6 +305,12 @@ async fn inner(opts: Opts) -> Result<()> {
         return update::run().await;
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the one filesystem, handed to everything else"
+    )]
+    let fs = Filesystem::from(terrarium::Real);
+
     let mut config = Config::default();
 
     let mut has_errors = false;
@@ -321,7 +328,7 @@ async fn inner(opts: Opts) -> Result<()> {
         let d = config::Diagnostics::new();
 
         config
-            .add_from_path(path, missing, &d)
+            .add_from_path(&fs, path, missing, &d)
             .with_context(|| Message::Config(path.to_owned()))?;
 
         for error in d.into_errors() {
@@ -376,9 +383,9 @@ async fn inner(opts: Opts) -> Result<()> {
         homes.push(path.clone());
     }
 
-    let home = home::new(homes);
+    let home = home::new(fs.clone(), homes);
     let hosts = hosts.build();
-    let hosts_handle = tokio::spawn(hosts::spawn(hosts.clone(), config.clone()));
+    let hosts_handle = tokio::spawn(hosts::spawn(fs.clone(), hosts.clone(), config.clone()));
 
     let ping_state = ping_loop::State::new();
     let pinger_handle = task::spawn(ping_loop::new(ping_state.clone(), hosts.clone()));
@@ -398,7 +405,7 @@ async fn inner(opts: Opts) -> Result<()> {
     )
     .await?;
 
-    let mokuro = mokuro::router(templates, config);
+    let mokuro = mokuro::router(fs, templates, config);
 
     // build our application with a route
     let app = Router::new()

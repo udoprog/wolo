@@ -2,8 +2,10 @@ use core::fmt;
 
 use std::borrow::Cow;
 
-use rust_embed::{EmbeddedFile, RustEmbed};
+use rust_embed::EmbeddedFile;
 use serde::Serialize;
+
+use self::assets::Assets;
 
 pub(crate) struct Base64([u8; 32]);
 
@@ -26,9 +28,17 @@ impl Serialize for Base64 {
     }
 }
 
-#[derive(RustEmbed)]
-#[folder = "static/"]
-struct Assets;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "debug builds read the assets from the source directory"
+)]
+mod assets {
+    use rust_embed::RustEmbed;
+
+    #[derive(RustEmbed)]
+    #[folder = "static/"]
+    pub(super) struct Assets;
+}
 
 const FILES: &[&str] = &["style.css", "network.js", "morphdom-2.7.8.js"];
 

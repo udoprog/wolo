@@ -345,7 +345,7 @@ mod tests {
             templates: crate::utils::load_templates().unwrap(),
             hosts: hosts::State::with_hosts(hosts),
             showcase: showcase::new(false),
-            home: home::new(Vec::new()),
+            home: home::new(terrarium::Memory::new().into(), Vec::new()),
             socket: BroadcastSocket::bind().await.unwrap(),
         };
 

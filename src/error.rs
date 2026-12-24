@@ -66,6 +66,8 @@ pub(crate) enum Message {
     SendingWakePacket,
     #[message("reading {0}")]
     Reading(PathBuf),
+    #[message("reading the library")]
+    ReadingLibrary,
     #[message("Running the update")]
     RunningUpdate,
     #[message(

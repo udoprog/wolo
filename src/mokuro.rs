@@ -10,7 +10,8 @@ use axum::routing::get;
 use because::Context as _;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
-use tokio::fs;
+use terrarium::Filesystem;
+use tokio::task;
 
 use crate::Error;
 use crate::config::Config;
@@ -27,17 +28,22 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 
 #[derive(Clone)]
 struct S {
+    fs: Filesystem,
     templates: Templates,
     config: Arc<Config>,
 }
 
-pub(super) fn router(templates: Templates, config: Arc<Config>) -> Router {
+pub(super) fn router(fs: Filesystem, templates: Templates, config: Arc<Config>) -> Router {
     Router::new()
         .route("/", get(list_all))
         .route("/{id}/{name}", get(list_one))
         .route("/{id}/{group}/{name}", get(load))
         .route("/{id}/{group}/{name}/{*key}", get(static_file))
-        .with_state(S { templates, config })
+        .with_state(S {
+            fs,
+            templates,
+            config,
+        })
 }
 
 #[derive(Serialize)]
@@ -66,37 +72,61 @@ fn render(templates: &Templates, title: &str, mut links: Vec<Link>) -> Result<Ht
     Ok(Html(o))
 }
 
-async fn list_all(State(S { templates, config }): State<S>) -> Result<Html<String>, Error> {
-    let mut links = Vec::new();
+/// Run the file access of a request where blocking is fine.
+async fn blocking<T>(f: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Result<T, Error>
+where
+    T: Send + 'static,
+{
+    task::spawn_blocking(f)
+        .await
+        .context(Message::ReadingLibrary)?
+}
 
-    for (n, m) in config.mokuro.iter().enumerate() {
-        let reading = || Message::Reading(m.path.clone());
-        let mut d = fs::read_dir(&m.path).await.with_context(reading)?;
+async fn list_all(
+    State(S {
+        fs,
+        templates,
+        config,
+    }): State<S>,
+) -> Result<Html<String>, Error> {
+    let links = blocking(move || {
+        let mut links = Vec::new();
 
-        while let Some(d) = d.next_entry().await.with_context(reading)? {
-            let d = d.path();
+        for (n, m) in config.mokuro.iter().enumerate() {
+            let reading = || Message::Reading(m.path.clone());
 
-            // Unlike the type of the entry, this follows symlinks.
-            if !fs::metadata(&d).await.is_ok_and(|m| m.is_dir()) {
-                continue;
+            for d in fs.read_dir(&m.path).with_context(reading)? {
+                let d = d.with_context(reading)?.path();
+
+                // Unlike the type of the entry, this follows symlinks.
+                if !fs.is_dir(&d) {
+                    continue;
+                }
+
+                let Some(file_name) = d.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+
+                links.push(Link {
+                    title: file_name.to_owned(),
+                    href: href(n, &[file_name]),
+                });
             }
-
-            let Some(file_name) = d.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-
-            links.push(Link {
-                title: file_name.to_owned(),
-                href: href(n, &[file_name]),
-            });
         }
-    }
+
+        Ok(links)
+    })
+    .await?;
 
     render(&templates, "Mokuro", links)
 }
 
 async fn list_one(
-    State(S { templates, config }): State<S>,
+    State(S {
+        fs,
+        templates,
+        config,
+    }): State<S>,
     Path((n, group)): Path<(usize, String)>,
 ) -> Result<Html<String>, Error> {
     let Some(config) = config.mokuro.get(n) else {
@@ -104,36 +134,37 @@ async fn list_one(
     };
 
     let path = resolve(&config.path, &[&group]).ok_or_else(Error::not_found)?;
-    let mut d = found(fs::read_dir(&path).await, &path)?;
+    let title = group.clone();
 
-    let mut links = Vec::new();
+    let links = blocking(move || {
+        let mut links = Vec::new();
 
-    while let Some(d) = d
-        .next_entry()
-        .await
-        .with_context(|| Message::Reading(path.clone()))?
-    {
-        let d = d.path();
+        for d in found(fs.read_dir(&path), &path)? {
+            let d = d.with_context(|| Message::Reading(path.clone()))?.path();
 
-        if !matches!(d.extension().and_then(|s| s.to_str()), Some("html")) {
-            continue;
+            if !matches!(d.extension().and_then(|s| s.to_str()), Some("html")) {
+                continue;
+            }
+
+            let Some(name) = d.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+
+            links.push(Link {
+                title: name.to_owned(),
+                href: href(n, &[&group, name]),
+            });
         }
 
-        let Some(name) = d.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
+        Ok(links)
+    })
+    .await?;
 
-        links.push(Link {
-            title: name.to_owned(),
-            href: href(n, &[&group, name]),
-        });
-    }
-
-    render(&templates, &group, links)
+    render(&templates, &title, links)
 }
 
 async fn load(
-    State(S { config, .. }): State<S>,
+    State(S { fs, config, .. }): State<S>,
     Path((n, group, name)): Path<(usize, String, String)>,
 ) -> Result<Html<Vec<u8>>, Error> {
     let Some(config) = config.mokuro.get(n) else {
@@ -141,12 +172,12 @@ async fn load(
     };
 
     let p = volume_path(&config.path, &group, &name).ok_or_else(Error::not_found)?;
-    let bytes = found(fs::read(&p).await, &p)?;
+    let bytes = blocking(move || found(fs.read(&p), &p)).await?;
     Ok(Html(bytes))
 }
 
 async fn static_file(
-    State(S { config, .. }): State<S>,
+    State(S { fs, config, .. }): State<S>,
     Path((n, group, name, rest)): Path<(usize, String, String, String)>,
 ) -> Result<Response, Error> {
     let Some(config) = config.mokuro.get(n) else {
@@ -155,7 +186,7 @@ async fn static_file(
 
     let p = resolve(&config.path, &[&group, &name, &rest]).ok_or_else(Error::not_found)?;
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
-    let bytes = found(fs::read(&p).await, &p)?;
+    let bytes = blocking(move || found(fs.read(&p), &p)).await?;
     Ok(([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response())
 }
 
@@ -253,9 +284,15 @@ fn resolve(root: &FsPath, params: &[&str]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
+    use terrarium::Memory;
     use tower::ServiceExt as _;
+
+    use crate::ErrorKind;
 
     use super::*;
 
@@ -363,13 +400,180 @@ mod tests {
         assert!(!page.contains("/style.css?\""), "{page}");
     }
 
-    #[tokio::test]
-    async fn missing_paths_are_not_found() {
+    fn serve(memory: &Memory, root: &str) -> Router {
         let mut config = Config::default();
-        config.push_mokuro_path(FsPath::new("missing-library"));
+        config.push_mokuro_path(FsPath::new(root));
 
         let templates = crate::utils::load_templates().unwrap();
-        let router = router(templates, Arc::new(config));
+        router(memory.clone().into(), templates, Arc::new(config))
+    }
+
+    async fn request(router: &Router, uri: &str) -> Response {
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    /// Get the content type and body of a page which exists.
+    async fn fetch(router: &Router, uri: &str) -> (String, Vec<u8>) {
+        let response = request(router, uri).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+
+        let mime = response.headers().get(header::CONTENT_TYPE).unwrap();
+        let mime = mime.to_str().unwrap().to_owned();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (mime, body.to_vec())
+    }
+
+    /// Get the links of a listing, as they are written in the page.
+    async fn links(router: &Router, uri: &str) -> Vec<String> {
+        let (_, body) = fetch(router, uri).await;
+        let body = String::from_utf8(body).unwrap().replace("&#x2f;", "/");
+
+        body.lines()
+            .filter_map(|line| line.strip_prefix("<li>")?.strip_suffix("</li>"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn library_lists_its_groups() {
+        let memory = Memory::new();
+        memory.put("/library/B 10/Vol. 1.html", b"").unwrap();
+        memory.put("/library/B 2/Vol. 1.html", b"").unwrap();
+        memory.put("/library/file.html", b"").unwrap();
+
+        let name = OsStr::from_bytes(b"bad \xff");
+        let path = FsPath::new("/library").join(name);
+        memory.create_dir_all(path).unwrap();
+
+        assert_eq!(
+            links(&serve(&memory, "/library"), "/").await,
+            [
+                "<a href=\"/mokuro/0/B%202\">B 2</a>",
+                "<a href=\"/mokuro/0/B%2010\">B 10</a>",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_lists_its_volumes() {
+        let memory = Memory::new();
+        memory.put("/library/group/Vol. 10.html", b"").unwrap();
+        memory.put("/library/group/Vol. 2.html", b"").unwrap();
+        memory.put("/library/group/Vol. 2/001.jpg", b"").unwrap();
+        memory.put("/library/group/notes.txt", b"").unwrap();
+
+        let name = OsStr::from_bytes(b"bad \xff.html");
+        let path = FsPath::new("/library/group").join(name);
+        memory.put(path, b"").unwrap();
+
+        assert_eq!(
+            links(&serve(&memory, "/library"), "/0/group").await,
+            [
+                "<a href=\"/mokuro/0/group/Vol.%202\">Vol. 2</a>",
+                "<a href=\"/mokuro/0/group/Vol.%2010\">Vol. 10</a>",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn volumes_and_their_files_are_served() {
+        let memory = Memory::new();
+        memory.put("/library/group/Vol. 1.html", b"page").unwrap();
+        memory.put("/library/group/Vol. 1/001.jpg", b"jpg").unwrap();
+        memory.put("/library/group/Vol. 1/a/b.css", b"css").unwrap();
+        let router = serve(&memory, "/library");
+
+        let (mime, body) = fetch(&router, "/0/group/Vol.%201").await;
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert_eq!(body, b"page");
+
+        let (mime, body) = fetch(&router, "/0/group/Vol.%201/001.jpg").await;
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(body, b"jpg");
+
+        let (mime, body) = fetch(&router, "/0/group/Vol.%201/a/b.css").await;
+        assert_eq!(mime, "text/css");
+        assert_eq!(body, b"css");
+    }
+
+    #[tokio::test]
+    async fn paths_of_another_type_are_not_found() {
+        let memory = Memory::new();
+        memory.put("/library/file", b"").unwrap();
+        memory.create_dir_all("/library/group/dir.html").unwrap();
+        memory.create_dir_all("/library/group/page/images").unwrap();
+        let router = serve(&memory, "/library");
+
+        for uri in [
+            "/0/missing",
+            "/0/file",
+            "/0/group/missing",
+            "/0/group/dir",
+            "/0/group/page/missing.jpg",
+            "/0/group/page/images",
+            "/0/file/page/001.jpg",
+        ] {
+            let response = request(&router, uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn symlinks_are_followed_and_broken_ones_skipped() {
+        let memory = Memory::new();
+        memory.put("/disk/series/Vol.html", b"page").unwrap();
+        memory.create_dir_all("/library").unwrap();
+        memory.symlink("/disk/series", "/library/linked").unwrap();
+        memory.symlink("/disk/gone", "/library/broken").unwrap();
+        let router = serve(&memory, "/library");
+
+        assert_eq!(
+            links(&router, "/").await,
+            ["<a href=\"/mokuro/0/linked\">linked</a>"]
+        );
+
+        assert_eq!(
+            links(&router, "/0/linked").await,
+            ["<a href=\"/mokuro/0/linked/Vol\">Vol</a>"]
+        );
+
+        let (_, body) = fetch(&router, "/0/linked/Vol").await;
+        assert_eq!(body, b"page");
+
+        let response = request(&router, "/0/broken").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_hidden() {
+        let memory = Memory::new();
+        memory.put("/library/group/page.html", b"page").unwrap();
+        let router = serve(&memory, "/library");
+
+        for uri in ["/", "/0/group", "/0/group/page"] {
+            _ = memory.fail_reads(0, 1, io::ErrorKind::PermissionDenied);
+            let response = request(&router, uri).await;
+            let status = response.status();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+        }
+
+        let path = FsPath::new("/library/group");
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+
+        let Err(Error {
+            kind: ErrorKind::Other(error),
+        }) = found::<()>(Err(error), path)
+        else {
+            panic!("expected an error which is reported");
+        };
+
+        assert_eq!(error.to_string(), "reading /library/group");
+    }
+
+    #[tokio::test]
+    async fn missing_paths_are_not_found() {
+        let router = serve(&Memory::new(), "/missing-library");
 
         for uri in [
             "/9/group",
@@ -379,19 +583,20 @@ mod tests {
             "/0/group/page",
             "/0/group/page/001.jpg",
         ] {
-            let request = Request::get(uri).body(Body::empty()).unwrap();
-            let response = router.clone().oneshot(request).await.unwrap();
+            let response = request(&router, uri).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
     }
 
     #[tokio::test]
     async fn encoded_requests_are_not_found() {
-        let mut config = Config::default();
-        config.push_mokuro_path(FsPath::new(ROOT));
-
-        let templates = crate::utils::load_templates().unwrap();
-        let router = router(templates, Arc::new(config));
+        let memory = Memory::new();
+        memory.put("/library/group/page/001.jpg", b"").unwrap();
+        memory.put("/sibling/private.html", b"").unwrap();
+        memory.put("/outside.txt", b"").unwrap();
+        memory.put("/etc/os-release", b"").unwrap();
+        memory.put("/etc/os-release.html", b"").unwrap();
+        let router = serve(&memory, "/library");
 
         for uri in [
             "/0/%2F",
@@ -403,8 +608,7 @@ mod tests {
             "/0/group/page/../../../outside.txt",
             "/0/group%00",
         ] {
-            let request = Request::get(uri).body(Body::empty()).unwrap();
-            let response = router.clone().oneshot(request).await.unwrap();
+            let response = request(&router, uri).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
     }

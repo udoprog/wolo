@@ -3,7 +3,7 @@ name = "wolo"
 version = "0.0.13"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.100.1"
 description = "A lightweight rust service to do basic network monitoring."
 readme = "README.md"
 homepage = "https://udoprog.github.io/wolo/"
@@ -36,8 +36,10 @@ toml = "1.2.3"
 reinstallme = { version = "0.1.4", features = ["reinstall"] }
 because = "0.2.3"
 percent-encoding = "2.3.2"
+terrarium = { version = "0.10.1", default-features = false, features = ["std", "alloc"] }
 
 [dev-dependencies]
+terrarium = { version = "0.10.1", default-features = false, features = ["std", "alloc", "memory"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]

@@ -4,12 +4,12 @@ use core::str::FromStr;
 use core::{fmt, iter};
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use because::Context;
 use macaddr::MacAddr6;
+use terrarium::Filesystem;
 use toml::Value;
 
 use crate::error::{Message, Result};
@@ -146,11 +146,12 @@ impl Config {
     /// Add to configuration from the given path.
     pub fn add_from_path(
         &mut self,
+        fs: &Filesystem,
         path: &Path,
         missing: Missing,
         diag: &Diagnostics,
     ) -> Result<()> {
-        let bytes = match (fs::read(path), missing) {
+        let bytes = match (fs.read(path), missing) {
             (Err(error), Missing::Ignore) if error.kind() == ErrorKind::NotFound => return Ok(()),
             (result, _) => result.context(Message::ReadingConfig)?,
         };
@@ -483,6 +484,8 @@ impl Diagnostics {
 
 #[cfg(test)]
 mod tests {
+    use terrarium::Memory;
+
     use super::*;
 
     fn load(files: &[&str]) -> Config {
@@ -615,17 +618,42 @@ mod tests {
 
     #[test]
     fn missing_config_is_only_ignored_when_optional() {
-        let path = Path::new("/nonexistent/wolo/config.toml");
+        let fs = Filesystem::from(Memory::new());
+        let path = Path::new("/etc/wolo/config.toml");
         let diag = Diagnostics::new();
 
         Config::default()
-            .add_from_path(path, Missing::Ignore, &diag)
+            .add_from_path(&fs, path, Missing::Ignore, &diag)
             .unwrap();
 
         let error = Config::default()
-            .add_from_path(path, Missing::Error, &diag)
+            .add_from_path(&fs, path, Missing::Error, &diag)
             .unwrap_err();
 
         assert_eq!(error.to_string(), "failed to read config file");
+    }
+
+    #[test]
+    fn unreadable_config_is_an_error_when_optional() {
+        let memory = Memory::new();
+        let path = Path::new("/etc/wolo/config.toml");
+        memory.put(path, b"bind = \"localhost:3000\"").unwrap();
+        _ = memory.fail_reads(0, 1, ErrorKind::PermissionDenied);
+
+        let fs = Filesystem::from(memory);
+        let diag = Diagnostics::new();
+        let mut config = Config::default();
+
+        let error = config
+            .add_from_path(&fs, path, Missing::Ignore, &diag)
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to read config file");
+
+        config
+            .add_from_path(&fs, path, Missing::Ignore, &diag)
+            .unwrap();
+
+        assert_eq!(config.bind.as_deref(), Some("localhost:3000"));
     }
 }

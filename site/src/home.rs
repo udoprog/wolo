@@ -238,7 +238,7 @@ pub fn Home() -> Html {
                         <code>{ "sudo dnf upgrade wolo" }</code>
                         { "." }
                     </p>
-                    <p>{ "Or build from source on Linux with Cargo (Rust 1.91+):" }</p>
+                    <p>{ "Or build from source on Linux with Cargo (Rust 1.100.1+):" }</p>
                     <Cluster nowrap=true class={class::COMMAND}>
                         <CodeSnippet code={FROM_SOURCE} class={classes!(class::TERMINAL, sockel::class::GROW)} />
                         <CopyButton text={FROM_SOURCE} />
