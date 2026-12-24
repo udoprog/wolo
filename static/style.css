@@ -55,6 +55,11 @@ button.primary:hover {
     margin-left: 0.2em;
 }
 
+.copy.copied::after {
+    content: " copied";
+    color: #008000;
+}
+
 .block {
     display: block;
     padding: 0.5em;
@@ -95,10 +100,6 @@ button.primary:hover {
     border-radius: 4px;
     border-spacing: 1em;
     overflow-x: scroll;
-}
-
-.records > .title {
-    font-weight: bold;
 }
 
 .records > .record:not(:first-child) {
@@ -156,12 +157,5 @@ button.primary:hover {
 
     .block {
         text-align: center;
-    }
-
-    .pings > .ping {
-        display: inline-block;
-        width: 260px;
-        margin: 0.5em;
-        text-align: left;
     }
 }

@@ -1,41 +1,58 @@
-import morphdom from 'https://esm.run/morphdom';
+import morphdom from './morphdom-2.7.8.js';
 
-/**
- * @param {HTMLElement} node 
- */
-function clipboardCopy(node) {
-    navigator.clipboard.writeText(node.textContent);
-    node.classList.add('copied');
-
-    if (node.copyTimeout) {
-        clearTimeout(node.copyTimeout);
-    }
-
-    node.copyTimeout = setTimeout(function() {
-        node.classList.remove('copied');
-    }, 500);
-}
-
-/**
- * @param {HTMLElement} node 
- * @param {string} className 
- * @returns {HTMLElement|null}
- */
-function findNextByClass(node, className) {
-    let sibling = node.nextElementSibling;
-
-    while (sibling) {
-        if (sibling.classList.contains(className)) {
-            return sibling;
-        }
-
-        sibling = sibling.nextElementSibling;
-    }
-
-    return null;
-}
-
+const COPIED_DURATION = 1000;
 const NOTICE_DURATION = 5000;
+const REFRESH_TIMEOUT = 10000;
+
+/**
+ * Copy the text of a node.
+ *
+ * `navigator.clipboard` is only available over https or on localhost, so fall
+ * back to copying a selection.
+ *
+ * @param {HTMLElement} node
+ * @returns {Promise<boolean>} whether the text was copied.
+ */
+async function copyText(node) {
+    if (navigator.clipboard) {
+        try {
+            await navigator.clipboard.writeText(node.textContent);
+            return true;
+        } catch (error) {
+            console.warn('Clipboard refused, copying a selection instead', error);
+        }
+    }
+
+    const selection = window.getSelection();
+
+    if (!selection) {
+        return false;
+    }
+
+    selection.selectAllChildren(node);
+    const copied = document.execCommand('copy');
+    selection.removeAllRanges();
+    return copied;
+}
+
+/**
+ * @param {MouseEvent} event
+ */
+async function onClick(event) {
+    const button = event.target.closest('.copy');
+    const node = button?.previousElementSibling;
+
+    if (!node?.classList.contains('copyable') || !await copyText(node)) {
+        return;
+    }
+
+    button.classList.add('copied');
+    clearTimeout(button.copyTimeout);
+
+    button.copyTimeout = setTimeout(() => {
+        button.classList.remove('copied');
+    }, COPIED_DURATION);
+}
 
 /**
  * Drop the outcome of a wake request from the address bar, so that it isn't
@@ -56,47 +73,68 @@ function takeNotice() {
     return () => performance.now() < until ? initial : window.location.href;
 }
 
-document.addEventListener('DOMContentLoaded', function() {
-    let options = {
-        onNodeAdded: function(node) {
-            if (!(node instanceof HTMLElement)) {
-                return;
+/**
+ * Say that the page is out of date. The row isn't part of what the server
+ * renders, so the next good refresh removes it.
+ */
+function showStale() {
+    if (document.getElementById('stale')) {
+        return;
+    }
+
+    const row = document.createElement('div');
+    row.id = 'stale';
+    row.className = 'row error';
+    row.textContent = 'Out of date: could not refresh';
+    document.querySelector('h1')?.after(row);
+}
+
+/**
+ * @param {string} url
+ */
+async function refresh(url) {
+    const response = await fetch(url, { signal: AbortSignal.timeout(REFRESH_TIMEOUT) });
+
+    if (response.status !== 200) {
+        throw new Error(`Unexpected status ${response.status}`);
+    }
+
+    const html = await response.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+
+    morphdom(document.body, doc.body, {
+        onBeforeElUpdated: (from, to) => {
+            if (from.classList.contains('copied')) {
+                to.classList.add('copied');
             }
 
-            if (node.classList.contains('copyable')) {
-                let copy = findNextByClass(node, 'copy');
-
-                if (copy) {
-                    copy.addEventListener('click', function(e) {
-                        console.log(node);
-                        clipboardCopy(node);
-                    });
-                }
-            }
+            return true;
         },
-    };
-
-    document.body.querySelectorAll('*').forEach(function(element) {
-        options.onNodeAdded(element);
     });
+}
 
-    let value = parseInt(document.body.getAttribute('data-auto-refresh') || "0");
+function startRefresh() {
+    const interval = parseInt(document.body.getAttribute('data-auto-refresh') || '0');
 
-    if (!value) {
+    if (!interval) {
         return;
     }
 
     const refreshUrl = takeNotice();
 
-    setInterval(function() {
-        fetch(refreshUrl()).then(response => {
-            if (response.status === 200) {
-                return response.text();
-            }
-        }).then(html => {
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            morphdom(document.body, doc.body, options);
-        });
-    }, value);
-});
+    async function run() {
+        try {
+            await refresh(refreshUrl());
+        } catch (error) {
+            console.warn('Failed to refresh', error);
+            showStale();
+        }
+
+        setTimeout(run, interval);
+    }
+
+    setTimeout(run, interval);
+}
+
+document.addEventListener('click', onClick);
+startRefresh();

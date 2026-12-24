@@ -30,9 +30,9 @@ impl Serialize for Base64 {
 #[folder = "static/"]
 struct Assets;
 
-pub(super) fn hash() -> Base64 {
-    const FILES: &[&str] = &["style.css", "network.js"];
+const FILES: &[&str] = &["style.css", "network.js", "morphdom-2.7.8.js"];
 
+pub(super) fn hash() -> Base64 {
     let mut base = [0u8; 32];
 
     for path in FILES {
@@ -54,4 +54,16 @@ pub(super) fn get(path: &str) -> Option<EmbeddedFile> {
 
 pub(super) fn iter() -> impl Iterator<Item = Cow<'static, str>> {
     Assets::iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_files_exist() {
+        for path in FILES {
+            assert!(get(path).is_some(), "missing {path}");
+        }
+    }
 }
