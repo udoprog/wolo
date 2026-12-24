@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::pin::pin;
 use core::time::Duration;
@@ -9,16 +10,18 @@ use std::sync::Arc;
 use because::Context;
 use lib::{Buffer, Outcome, Pinger, Response};
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
 use crate::error::{Error, Message};
-use crate::host_name_cache::{CacheNameResult, HostNameCache};
+use crate::host_name_cache::{CacheNameResult, HostNameCache, Lookups};
 use crate::hosts;
+use crate::utils::error_chain;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const NEXT: Duration = Duration::from_secs(1);
+/// How long after it was sent a ping can still be replied to.
+const EXPIRE: Duration = TIMEOUT.saturating_mul(2);
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -139,65 +142,98 @@ pub struct PingError {
     pub sampled: Instant,
 }
 
+/// The socket used for one version of ICMP.
+struct Socket {
+    /// The pinger, or why there is none.
+    pinger: Result<Pinger, String>,
+    buf: Buffer,
+}
+
+impl Socket {
+    fn new(kind: PingKind, pinger: Result<Pinger, lib::Error>) -> Self {
+        let pinger = pinger.map_err(|error| {
+            let error = unavailable(kind, &error);
+            tracing::warn!("{error}");
+            error
+        });
+
+        Self {
+            pinger,
+            buf: Buffer::new(),
+        }
+    }
+
+    fn ping(&mut self, address: IpAddr, data: &[u8]) -> Result<(), String> {
+        let pinger = self.pinger.as_ref().map_err(String::clone)?;
+
+        pinger
+            .ping(&mut self.buf, address, data)
+            .map_err(|error| error_chain(&error))?;
+
+        Ok(())
+    }
+
+    /// Receive the next response, which never happens without a pinger.
+    async fn recv(&mut self) -> Result<Response, lib::Error> {
+        match &self.pinger {
+            Ok(pinger) => pinger.recv(&mut self.buf).await,
+            Err(..) => future::pending().await,
+        }
+    }
+}
+
+fn unavailable(kind: PingKind, error: &lib::Error) -> String {
+    format!("{kind} is not available: {}", error_chain(error))
+}
+
 struct PingerService {
-    v4: Pinger,
-    v6: Pinger,
-    b1: Buffer,
-    b2: Buffer,
+    v4: Socket,
+    v6: Socket,
     id: u64,
 }
 
 impl PingerService {
-    async fn ping(&mut self, address: IpAddr) -> Result<Option<u64>, lib::Error> {
-        match address {
-            IpAddr::V4(ip) => {
-                pub fn is_unicast(addr: &Ipv4Addr) -> bool {
-                    !addr.is_multicast()
-                        && !addr.is_loopback()
-                        && !addr.is_link_local()
-                        && !addr.is_broadcast()
-                        && !addr.is_documentation()
-                        && !addr.is_unspecified()
-                }
-
-                if !is_unicast(&ip) {
-                    return Ok(None);
-                }
-
-                let id = self.id;
-                let bytes = id.to_be_bytes();
-                self.v4.ping(&mut self.b1, IpAddr::V4(ip), &bytes).await?;
-                self.id = self.id.wrapping_add(1);
-                Ok(Some(id))
+    /// Construct the service, which needs at least one version of ICMP to work.
+    fn new() -> Result<Self, Error> {
+        let (v4, v6) = match (Pinger::v4(), Pinger::v6()) {
+            (Err(v4), Err(v6)) => {
+                tracing::error!("{}", unavailable(PingKind::V6, &v6));
+                return Err(v4).context(Message::CreatingPinger(PingKind::V4));
             }
-            IpAddr::V6(ip) => {
-                pub fn is_unicast(addr: &Ipv6Addr) -> bool {
-                    !addr.is_multicast()
-                        && !addr.is_loopback()
-                        && !addr.is_unicast_link_local()
-                        && !addr.is_unspecified()
-                }
+            pingers => pingers,
+        };
 
-                if !is_unicast(&ip) {
-                    return Ok(None);
-                }
+        Ok(Self {
+            v4: Socket::new(PingKind::V4, v4),
+            v6: Socket::new(PingKind::V6, v6),
+            id: 0,
+        })
+    }
 
-                let id = self.id;
-                let bytes = id.to_be_bytes();
-                self.v6.ping(&mut self.b2, IpAddr::V6(ip), &bytes).await?;
-                self.id = self.id.wrapping_add(1);
-                Ok(Some(id))
-            }
+    /// Ping an address, returning `None` if it is not one to be pinged.
+    fn ping(&mut self, address: IpAddr) -> Result<Option<u64>, String> {
+        let (socket, is_unicast) = match address {
+            IpAddr::V4(ip) => (&mut self.v4, is_unicast_v4(&ip)),
+            IpAddr::V6(ip) => (&mut self.v6, is_unicast_v6(&ip)),
+        };
+
+        if !is_unicast {
+            return Ok(None);
         }
+
+        let id = self.id;
+        socket.ping(address, &id.to_be_bytes())?;
+        self.id = self.id.wrapping_add(1);
+        Ok(Some(id))
     }
 
     async fn wait_for_result(&mut self) -> Result<(Response, PingKind, u64), Error> {
         let (response, kind, b) = tokio::select! {
-            r = self.v4.recv(&mut self.b1) => {
-                (r.context(Message::ReceivingPing)?, PingKind::V4, &self.b1)
+            r = self.v4.recv() => {
+                (r.context(Message::ReceivingPing)?, PingKind::V4, &self.v4.buf)
             }
-            r = self.v6.recv(&mut self.b2) => {
-                (r.context(Message::ReceivingPing)?, PingKind::V6, &self.b2)
+            r = self.v6.recv() => {
+                (r.context(Message::ReceivingPing)?, PingKind::V6, &self.v6.buf)
             }
         };
 
@@ -207,14 +243,24 @@ impl PingerService {
     }
 }
 
+fn is_unicast_v4(addr: &Ipv4Addr) -> bool {
+    !addr.is_multicast()
+        && !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_broadcast()
+        && !addr.is_documentation()
+        && !addr.is_unspecified()
+}
+
+fn is_unicast_v6(addr: &Ipv6Addr) -> bool {
+    !addr.is_multicast()
+        && !addr.is_loopback()
+        && !addr.is_unicast_link_local()
+        && !addr.is_unspecified()
+}
+
 pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> {
-    let mut service = PingerService {
-        v4: Pinger::v4().context(Message::CreatingPinger(PingKind::V4))?,
-        v6: Pinger::v6().context(Message::CreatingPinger(PingKind::V6))?,
-        b1: Buffer::new(),
-        b2: Buffer::new(),
-        id: 0u64,
-    };
+    let mut service = PingerService::new()?;
 
     // A host cache.
     let mut cache = HostNameCache::new();
@@ -225,11 +271,11 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
     // Hosts we've already seen.
     let mut old = HashSet::new();
     // Domain lookup tasks.
-    let mut domain = JoinSet::new();
+    let mut lookups = Lookups::default();
     // Map of host ids to their domain pinger tasks.
     let mut domains = BTreeMap::<Uuid, Arc<CacheNameResult>>::new();
     // Pending pings.
-    let mut deferred = HashMap::<u64, Defer>::new();
+    let mut deferred = Deferred::default();
 
     let mut tasks = Tasks::default();
     // Wakeup for next task.
@@ -249,20 +295,18 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                 for host in hosts.hosts().await.iter() {
                     new.insert(host.id);
 
-                    let lookup = cache.get(host).await;
-                    let id = host.id;
-
-                    domain.spawn(async move {
-                        let result = lookup.get().await;
-                        (id, result)
-                    });
+                    if !lookups.contains(host.id) {
+                        let lookup = cache.get(host).await;
+                        lookups.start(host.id, lookup.get());
+                    }
                 }
 
                 if new != old {
                     for id in old.difference(&new) {
+                        lookups.cancel(*id);
                         tasks.remove_by_id(*id);
                         domains.remove(id);
-                        deferred.retain(|_, d| d.id != *id);
+                        deferred.remove_by_id(*id);
                         state.pinged.lock().await.remove(id);
                     }
 
@@ -270,13 +314,14 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                     old.extend(new.iter().copied());
                 }
             }
-            result = domain.join_next(), if !domain.is_empty() => {
-                let Some(result) = result else {
-                    continue;
+            Some((id, result)) = lookups.next() => {
+                let new = match result {
+                    Ok(new) => new,
+                    Err(error) => {
+                        tracing::error!(?id, "Name lookup failed, trying again at the next update: {}", error_chain(&error));
+                        continue;
+                    }
                 };
-
-                let (id, result) = result.context(Message::DomainTask)?;
-                let new = result.context(Message::DomainLookup)?;
 
                 if let Some(old) = domains.get(&id) && *new == **old {
                     continue;
@@ -285,7 +330,7 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                 tracing::info!(?id, ?new, "Domain updates");
 
                 tasks.remove_by_id(id);
-                deferred.retain(|_, d| d.id != id);
+                deferred.remove_by_id(id);
 
                 let mut pinged = state.pinged.lock().await;
                 let p = pinged.entry(id).or_default();
@@ -315,7 +360,7 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                     continue;
                 };
 
-                let Some(k) = deferred.remove(&id) else {
+                let Some(k) = deferred.take(id, Instant::now()) else {
                     tracing::trace!(?id, "missing deferred ping response");
                     continue;
                 };
@@ -354,11 +399,11 @@ pub(super) async fn new(state: State, hosts: hosts::State) -> Result<(), Error> 
                         What::Ping => {
                             tracing::trace!(?t, "pinging");
 
-                            let ping_id = match service.ping(t.key.addr).await {
+                            let ping_id = match service.ping(t.key.addr) {
                                 Ok(ping_id) => ping_id,
                                 Err(error) => {
                                     state.pinged.lock().await.entry(t.key.id).or_default().error(PingError {
-                                        error: error.to_string(),
+                                        error,
                                         kind: PingErrorKind::Address(t.key.addr),
                                         sampled: now,
                                     });
@@ -428,6 +473,40 @@ struct Defer {
     id: Uuid,
     addr: IpAddr,
     started: Instant,
+}
+
+/// Pings waiting for a reply, by the identifier they were sent with.
+///
+/// Identifiers are given out in the order pings are sent, so the first one is
+/// the oldest.
+#[derive(Default)]
+struct Deferred {
+    pings: BTreeMap<u64, Defer>,
+}
+
+impl Deferred {
+    fn insert(&mut self, ping_id: u64, defer: Defer) {
+        self.expire(defer.started);
+        self.pings.insert(ping_id, defer);
+    }
+
+    /// Take the ping which was replied to, unless it is too old.
+    fn take(&mut self, ping_id: u64, now: Instant) -> Option<Defer> {
+        self.expire(now);
+        self.pings.remove(&ping_id)
+    }
+
+    fn remove_by_id(&mut self, id: Uuid) {
+        self.pings.retain(|_, d| d.id != id);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(e) = self.pings.first_entry()
+            && now.saturating_duration_since(e.get().started) >= EXPIRE
+        {
+            e.remove();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -506,5 +585,150 @@ impl Tasks {
         self.timeouts.remove(&t.key);
         f(t).await;
         self.timeouts.insert(t.key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Uuid = Uuid::from_u128(1);
+    const B: Uuid = Uuid::from_u128(2);
+    const ADDR1: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    const ADDR2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn key(id: Uuid, addr: IpAddr, deadline: Instant) -> Key {
+        Key { deadline, id, addr }
+    }
+
+    fn defer(id: Uuid, started: Instant) -> Defer {
+        Defer {
+            id,
+            addr: ADDR1,
+            started,
+        }
+    }
+
+    #[test]
+    fn deadline_is_reported_once_until_modified() {
+        let now = Instant::now();
+        let mut tasks = Tasks::default();
+        assert!(tasks.is_empty());
+        assert_eq!(tasks.next_deadline(), None);
+
+        tasks.insert(key(A, ADDR1, now + SECOND), What::Ping);
+        tasks.insert(key(B, ADDR1, now), What::Ping);
+        assert_eq!(tasks.next_deadline(), Some(now));
+        assert_eq!(tasks.next_deadline(), None);
+
+        assert!(tasks.remove(key(B, ADDR1, now)).is_some());
+        assert_eq!(tasks.next_deadline(), Some(now + SECOND));
+    }
+
+    #[tokio::test]
+    async fn next_task_is_the_earliest_and_can_be_rescheduled() {
+        let now = Instant::now();
+        let mut tasks = Tasks::default();
+        tasks.insert(key(A, ADDR1, now + SECOND), What::Ping);
+        tasks.insert(key(A, ADDR2, now), What::Ping);
+
+        let addr = tasks
+            .next_task(async |t| {
+                t.key.deadline = now + TIMEOUT;
+                t.what = What::Timeout;
+                Some(t.key.addr)
+            })
+            .await;
+
+        assert_eq!(addr, Some(ADDR2));
+        assert_eq!(tasks.next_deadline(), Some(now + SECOND));
+
+        let addr = tasks.next_task(async |t| Some(t.key.addr)).await;
+        assert_eq!(addr, Some(ADDR1));
+        assert_eq!(tasks.timeouts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn with_mut_moves_the_deadline() {
+        let now = Instant::now();
+        let mut tasks = Tasks::default();
+        tasks.insert(key(A, ADDR1, now + TIMEOUT), What::Timeout);
+
+        tasks
+            .with_mut(A, ADDR1, async |t| t.key.deadline = now)
+            .await;
+
+        assert_eq!(tasks.next_deadline(), Some(now));
+        assert_eq!(tasks.timeouts.len(), 1);
+
+        tasks
+            .with_mut(B, ADDR1, async |_| panic!("there is no such task"))
+            .await;
+    }
+
+    #[test]
+    fn remove_by_id_leaves_other_hosts() {
+        let now = Instant::now();
+        let mut tasks = Tasks::default();
+        tasks.insert(key(A, ADDR1, now), What::Ping);
+        tasks.insert(key(A, ADDR2, now), What::Timeout);
+        tasks.insert(key(B, ADDR1, now + SECOND), What::Ping);
+
+        tasks.remove_by_id(A);
+        assert_eq!(tasks.tasks.len(), 1);
+        assert_eq!(tasks.next_deadline(), Some(now + SECOND));
+
+        tasks.remove_by_id(B);
+        assert!(tasks.is_empty());
+        assert!(tasks.tasks.is_empty());
+    }
+
+    #[test]
+    fn reply_after_the_timeout_still_counts() {
+        let now = Instant::now();
+        let mut deferred = Deferred::default();
+        deferred.insert(0, defer(A, now));
+
+        let late = now + TIMEOUT + SECOND;
+        assert!(deferred.take(0, late).is_some());
+        assert!(deferred.take(0, late).is_none());
+    }
+
+    #[test]
+    fn unanswered_pings_expire() {
+        let now = Instant::now();
+        let mut deferred = Deferred::default();
+        deferred.insert(0, defer(A, now));
+        deferred.insert(1, defer(B, now + SECOND));
+
+        assert!(deferred.take(0, now + EXPIRE).is_none());
+        assert!(deferred.take(1, now + EXPIRE).is_some());
+    }
+
+    #[test]
+    fn pings_to_a_host_that_is_down_do_not_pile_up() {
+        let mut now = Instant::now();
+        let mut deferred = Deferred::default();
+
+        for ping_id in 0..1000 {
+            deferred.insert(ping_id, defer(A, now));
+            now += TIMEOUT + NEXT;
+        }
+
+        assert_eq!(deferred.pings.len(), 2);
+    }
+
+    #[test]
+    fn removed_hosts_have_no_pending_pings() {
+        let now = Instant::now();
+        let mut deferred = Deferred::default();
+        deferred.insert(0, defer(A, now));
+        deferred.insert(1, defer(B, now));
+
+        deferred.remove_by_id(A);
+        assert!(deferred.take(0, now).is_none());
+        assert!(deferred.take(1, now).is_some());
     }
 }

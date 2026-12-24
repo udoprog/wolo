@@ -180,13 +180,13 @@ impl Pinger {
         })
     }
 
-    /// Send a ping.
+    /// Send a ping, failing if there is no room for it in the send buffer.
     ///
     /// To receive the response, call [`recv`](Self::recv).
-    pub async fn ping(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
+    pub fn ping(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
         match dest {
-            IpAddr::V4(..) => self.ping_v4(buf, dest, data).await,
-            IpAddr::V6(..) => self.ping_v6(buf, dest, data).await,
+            IpAddr::V4(..) => self.ping_v4(buf, dest, data),
+            IpAddr::V6(..) => self.ping_v6(buf, dest, data),
         }
     }
 
@@ -194,7 +194,7 @@ impl Pinger {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn ping_v4(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
+    fn ping_v4(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
         let sequence = self.next_seq();
 
         // NOTE: Checksum is calculated by the kernel for ICMPv4
@@ -206,11 +206,11 @@ impl Pinger {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(data);
 
-        self.send_to(buf.as_bytes(), dest).await?;
+        self.send_to(buf.as_bytes(), dest)?;
         Ok(sequence)
     }
 
-    async fn ping_v6(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
+    fn ping_v6(&self, buf: &mut Buffer, dest: IpAddr, data: &[u8]) -> Result<u16, Error> {
         let sequence = self.next_seq();
 
         // NOTE: Checksum is calculated by the kernel for ICMPv6
@@ -222,39 +222,38 @@ impl Pinger {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(data);
 
-        self.send_to(buf.as_bytes(), dest).await?;
+        self.send_to(buf.as_bytes(), dest)?;
         Ok(sequence)
     }
 
-    async fn send_to(&self, buf: &[u8], dest: IpAddr) -> Result<usize, Error> {
-        unsafe {
-            let (addr, addr_len) = to_sockaddr(SocketAddr::new(dest, 0));
+    /// This does not wait for room in the send buffer, which pings to hosts that
+    /// are down can fill for seconds. Neither would tokio, once an ICMP error has
+    /// been received: it then considers the socket closed for writing, which it
+    /// treats as always being ready.
+    fn send_to(&self, buf: &[u8], dest: IpAddr) -> Result<usize, Error> {
+        let (addr, addr_len) = to_sockaddr(SocketAddr::new(dest, 0));
 
-            let n = self
-                .socket
-                .async_io(Interest::WRITABLE, |socket| {
-                    retry_pending(|| {
-                        let n = libc::sendto(
-                            socket.as_raw_fd(),
-                            buf.as_ptr().cast::<c_void>(),
-                            buf.len(),
-                            0,
-                            &addr as *const _ as *const libc::sockaddr,
-                            addr_len,
-                        );
+        let n = retry_pending(|| {
+            // SAFETY: Both pointers are valid for the lengths they are passed with.
+            let n = unsafe {
+                libc::sendto(
+                    self.socket.as_raw_fd(),
+                    buf.as_ptr().cast::<c_void>(),
+                    buf.len(),
+                    0,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
 
-                        if n < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
 
-                        Ok(n as usize)
-                    })
-                })
-                .await
-                .map_err(ErrorKind::SendTo)?;
+            Ok(n as usize)
+        });
 
-            Ok(n)
-        }
+        Ok(n.map_err(ErrorKind::SendTo)?)
     }
 
     unsafe fn recv_from(
@@ -398,20 +397,26 @@ impl Pinger {
                 return Err(Error::new(ErrorKind::RecvErrorMissingOutcome));
             };
 
-            // Decode the original response so we can access the payload.
-            _ = Self::decode_response(buf, source.ip(), dest, 0)?;
-
-            Ok(Response {
-                outcome,
-                code: error.code,
-                source: source.ip(),
-                dest,
-                identifier: 0,
-                sequence: 0,
-                checksum: 0,
-                expected_checksum: 0,
-            })
+            Self::decode_error(buf, source.ip(), dest, outcome, error.code)
         }
+    }
+
+    /// Decode the ping that an ICMP error was sent in reply to.
+    fn decode_error(
+        buf: &mut Buffer,
+        source: IpAddr,
+        dest: IpAddr,
+        outcome: Outcome,
+        code: u8,
+    ) -> Result<Response, Error> {
+        let ping = Self::decode_response(buf, source, dest, 0)?;
+
+        Ok(Response {
+            outcome,
+            code,
+            checksum: 0,
+            ..ping
+        })
     }
 
     fn decode_response(
@@ -659,6 +664,31 @@ mod tests {
             assert!(bytes.iter().any(|&b| b != 0));
             assert_eq!(unsafe { from_sockaddr(&storage) }.unwrap(), addr);
         }
+    }
+
+    #[test]
+    fn error_has_the_sequence_of_its_ping() {
+        let mut header = icmp::v4::Header::ZEROED;
+        header.ty = icmp::v4::Type::ECHO_REQUEST;
+        header.set_checksum(0x1234);
+        header.set_sequence(7);
+
+        let mut buf = Buffer::new();
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend_from_slice(&[1, 2]);
+
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let outcome = Outcome::V4(icmp::v4::Type::UNREACHABLE);
+        let response = Pinger::decode_error(&mut buf, ip, ip, outcome, 1).unwrap();
+
+        assert_eq!(response.sequence, 7);
+        assert_eq!(response.code, 1);
+        assert_eq!(response.checksum, 0);
+        assert!(matches!(
+            response.outcome,
+            Outcome::V4(icmp::v4::Type::UNREACHABLE)
+        ));
+        assert_eq!(buf.as_bytes(), [1, 2]);
     }
 
     #[test]

@@ -58,10 +58,6 @@ pub(crate) enum Message {
     ReceivingPing,
     #[message("reading response payload")]
     ReadingPayload,
-    #[message("domain task panicked")]
-    DomainTask,
-    #[message("domain lookup failed")]
-    DomainLookup,
     #[message("binding broadcast socket")]
     BindingBroadcastSocket,
     #[message("building redirect")]

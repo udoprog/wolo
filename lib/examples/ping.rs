@@ -45,9 +45,7 @@ async fn main() -> Result<()> {
     let mut buf = lib::Buffer::new();
 
     loop {
-        pinger
-            .ping(&mut buf, dest, &[0xde, 0xad, 0xbe, 0xef])
-            .await?;
+        pinger.ping(&mut buf, dest, &[0xde, 0xad, 0xbe, 0xef])?;
 
         let res = pinger.recv(&mut buf).await?;
 

@@ -1,4 +1,5 @@
-use core::str;
+use core::error::Error;
+use core::{iter, str};
 
 use std::sync::Arc;
 
@@ -58,4 +59,32 @@ pub(crate) fn load_templates() -> Result<Templates, minijinja::Error> {
 
     env.add_filter("hex", |value: u16| Ok(format!("0x{:x}", value)));
     Ok(Templates { env: Arc::new(env) })
+}
+
+/// Format an error followed by its causes.
+pub(crate) fn error_chain(error: &dyn Error) -> String {
+    let mut out = error.to_string();
+
+    for cause in iter::successors(error.source(), |&e| e.source()) {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_chain_includes_every_cause() {
+        let error = "x".parse::<u32>().context(Message::ListenFd);
+        let error = error.context(Message::Pinger).unwrap_err();
+
+        assert_eq!(
+            error_chain(&error),
+            "pinger: setting up listen fd: invalid digit found in string"
+        );
+    }
 }

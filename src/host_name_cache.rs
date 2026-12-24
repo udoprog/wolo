@@ -1,13 +1,13 @@
 use core::net::IpAddr;
 use core::time::Duration;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map};
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::RwLock;
-use tokio::task::{self, JoinError, JoinHandle};
+use tokio::task::{self, AbortHandle, JoinError, JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::hosts::Host;
@@ -143,6 +143,55 @@ impl HostNameCacheLookup {
     }
 }
 
+/// Lookups under way, of which each host has at most one.
+#[derive(Default)]
+pub struct Lookups {
+    tasks: JoinSet<Result<Arc<CacheNameResult>, JoinError>>,
+    by_host: HashMap<Uuid, AbortHandle>,
+}
+
+impl Lookups {
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.by_host.contains_key(&id)
+    }
+
+    /// Start a lookup, unless the host already has one.
+    pub fn start(
+        &mut self,
+        id: Uuid,
+        lookup: impl Future<Output = Result<Arc<CacheNameResult>, JoinError>> + Send + 'static,
+    ) {
+        if let hash_map::Entry::Vacant(e) = self.by_host.entry(id) {
+            e.insert(self.tasks.spawn(lookup));
+        }
+    }
+
+    /// Cancel the lookup of a host, whose result is never returned.
+    pub fn cancel(&mut self, id: Uuid) {
+        if let Some(task) = self.by_host.remove(&id) {
+            task.abort();
+        }
+    }
+
+    /// Wait for the next lookup to end, or return `None` if there are none.
+    ///
+    /// This is cancel safe.
+    pub async fn next(&mut self) -> Option<(Uuid, Result<Arc<CacheNameResult>, JoinError>)> {
+        loop {
+            let (task, result) = match self.tasks.join_next_with_id().await? {
+                Ok(output) => output,
+                Err(error) => (error.id(), Err(error)),
+            };
+
+            // The task of a cancelled lookup belongs to no host, even if it had
+            // already ended by then.
+            if let Some((id, _)) = self.by_host.extract_if(|_, t| t.id() == task).next() {
+                return Some((id, result));
+            }
+        }
+    }
+}
+
 enum InnerKind {
     Found {
         results: Arc<CacheNameResult>,
@@ -202,5 +251,70 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].name, "unknown");
         assert_eq!(addresses, [ip("10.0.0.1"), ip("fd00::1")]);
+    }
+
+    const A: Uuid = Uuid::from_u128(1);
+    const B: Uuid = Uuid::from_u128(2);
+
+    fn found(address: &str) -> Result<Arc<CacheNameResult>, JoinError> {
+        Ok(Arc::new(CacheNameResult {
+            errors: Vec::new(),
+            addresses: vec![ip(address)],
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_host_has_one_lookup_at_a_time() {
+        let mut lookups = Lookups::default();
+        lookups.start(A, async { found("10.0.0.1") });
+        lookups.start(A, async { found("10.0.0.2") });
+        assert!(lookups.contains(A));
+
+        let (id, result) = lookups.next().await.unwrap();
+        assert_eq!(id, A);
+        assert_eq!(result.unwrap().addresses, [ip("10.0.0.1")]);
+        assert!(!lookups.contains(A));
+        assert!(lookups.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_lookup_has_no_result() {
+        let mut lookups = Lookups::default();
+        lookups.start(A, async { found("10.0.0.1") });
+        lookups.start(B, async { found("10.0.0.2") });
+        // Both have ended, but neither result was taken.
+        task::yield_now().await;
+        lookups.cancel(A);
+        assert!(!lookups.contains(A));
+
+        let (id, _) = lookups.next().await.unwrap();
+        assert_eq!(id, B);
+        assert!(lookups.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_started_after_cancelling_replaces_it() {
+        let mut lookups = Lookups::default();
+        lookups.start(A, async { found("10.0.0.1") });
+        task::yield_now().await;
+        lookups.cancel(A);
+        lookups.start(A, async { found("10.0.0.2") });
+
+        let (_, result) = lookups.next().await.unwrap();
+        assert_eq!(result.unwrap().addresses, [ip("10.0.0.2")]);
+        assert!(lookups.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_can_be_started_again() {
+        let mut lookups = Lookups::default();
+        lookups.start(A, async { panic!("lookup failed") });
+
+        let (id, result) = lookups.next().await.unwrap();
+        assert_eq!(id, A);
+        assert!(result.is_err());
+
+        lookups.start(A, async { found("10.0.0.1") });
+        assert!(lookups.next().await.unwrap().1.is_ok());
     }
 }
