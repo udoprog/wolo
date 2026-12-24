@@ -2202,6 +2202,7 @@ dependencies = [
  "mime",
  "mime_guess",
  "minijinja",
+ "percent-encoding",
  "rand",
  "reinstallme",
  "relative-path",

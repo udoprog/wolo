@@ -37,6 +37,7 @@ toml = "1.2.3"
 slab = "0.4.12"
 reinstallme = { version = "0.1.4", features = ["reinstall"] }
 because = "0.2.3"
+percent-encoding = "2.3.2"
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

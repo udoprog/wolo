@@ -97,6 +97,9 @@
 //! # Address and port to listen on (IPv4 or IPv6).
 //! bind = "localhost:3000"
 //!
+//! # Directories with Mokuro volumes to serve, see below.
+//! mokuro = ["/srv/manga"]
+//!
 //! # Per-host configuration (keyed by hostname).
 //! [hosts."example.com"]
 //! # MAC addresses associated with this host.
@@ -133,6 +136,23 @@
 //!
 //! Arbitrary Markdown is not supported: `#` lines set the page title,
 //! `* [Label](url)` lines add links, and other lines are shown as plain text.
+//!
+//! <br>
+//!
+//! #### Mokuro
+//!
+//! wolo can serve manga processed with
+//! [Mokuro](https://github.com/kha-white/mokuro), which makes the text in it
+//! selectable. Pass the directory holding your series with the `mokuro` config
+//! key or `--mokuro <path>` (repeatable), and open `/mokuro` to browse it.
+//!
+//! Each series is a directory, with an HTML file and a directory of images for
+//! every volume:
+//!
+//! ```text
+//! /srv/manga/My Series/Vol. 1.html
+//! /srv/manga/My Series/Vol. 1/001.jpg
+//! ```
 
 #![allow(clippy::drain_collect)]
 
