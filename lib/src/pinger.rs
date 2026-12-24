@@ -293,39 +293,35 @@ impl Pinger {
                 return Err(err);
             }
 
-            let mut cur = libc::CMSG_FIRSTHDR(&msghdr);
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msghdr).cast_const();
 
-            while let Some(cmsg) = cur.as_mut() {
-                match (cmsg.cmsg_level, cmsg.cmsg_type) {
+            // The payload is outside of the header, so it can't be read through a
+            // reference to that. Nor is it guaranteed to be aligned.
+            while !cmsg.is_null() {
+                let data = libc::CMSG_DATA(cmsg).cast_const();
+
+                match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
                     (libc::SOL_IP, libc::IP_RECVERR) => {
-                        let data = &*libc::CMSG_DATA(cmsg)
-                            .cast_const()
-                            .cast::<libc::sock_extended_err>();
-                        let ty = icmp::v4::Type::new(data.ee_type as u8);
+                        let data = ptr::read_unaligned(data.cast::<libc::sock_extended_err>());
+                        let ty = icmp::v4::Type::new(data.ee_type);
                         error.outcome = Some(Outcome::V4(ty));
                         error.code = data.ee_code;
                     }
                     (libc::SOL_IPV6, libc::IPV6_RECVERR) => {
-                        let data = &*libc::CMSG_DATA(cmsg)
-                            .cast_const()
-                            .cast::<libc::sock_extended_err>();
-                        let ty = icmp::v6::Type::new(data.ee_type as u8);
+                        let data = ptr::read_unaligned(data.cast::<libc::sock_extended_err>());
+                        let ty = icmp::v6::Type::new(data.ee_type);
                         error.outcome = Some(Outcome::V6(ty));
                         error.code = data.ee_code;
                     }
                     (libc::SOL_IP, libc::IP_PKTINFO) => {
-                        let data = &*libc::CMSG_DATA(cmsg)
-                            .cast_const()
-                            .cast::<libc::in_pktinfo>();
+                        let data = ptr::read_unaligned(data.cast::<libc::in_pktinfo>());
 
                         dest.replace(IpAddr::V4(Ipv4Addr::from_bits(
                             data.ipi_addr.s_addr.to_be(),
                         )));
                     }
                     (libc::SOL_IPV6, libc::IPV6_PKTINFO) => {
-                        let data = &*libc::CMSG_DATA(cmsg)
-                            .cast_const()
-                            .cast::<libc::in6_pktinfo>();
+                        let data = ptr::read_unaligned(data.cast::<libc::in6_pktinfo>());
 
                         dest.replace(IpAddr::V6(Ipv6Addr::from_octets(data.ipi6_addr.s6_addr)));
                     }
@@ -334,7 +330,7 @@ impl Pinger {
                     }
                 }
 
-                cur = libc::CMSG_NXTHDR(&msghdr, cmsg);
+                cmsg = libc::CMSG_NXTHDR(&msghdr, cmsg);
             }
 
             // The kernel has written `n` bytes to the start of `uninit`.
