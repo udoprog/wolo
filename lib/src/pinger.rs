@@ -10,13 +10,17 @@ use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
 
-use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
+use tokio::io::{Interest, Ready};
 
 use crate::Buffer;
 use crate::error::{Error, ErrorKind};
 use crate::icmp;
 use crate::ip;
+
+/// How many times a call is repeated after failing with an error which might
+/// have been left on the socket by an earlier ping.
+const MAX_RETRIES: usize = 3;
 
 macro_rules! rt {
     ($e:expr) => {{
@@ -47,6 +51,31 @@ pub struct Response {
 struct ErrorPayload {
     outcome: Option<Outcome>,
     code: u8,
+}
+
+/// The queues of a socket that messages are received from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    /// ICMP errors sent in reply to a ping.
+    Error,
+    /// Replies to a ping.
+    Normal,
+}
+
+impl Queue {
+    fn flags(self) -> c_int {
+        match self {
+            Queue::Error => libc::MSG_ERRQUEUE,
+            Queue::Normal => 0,
+        }
+    }
+
+    fn ready(self) -> Ready {
+        match self {
+            Queue::Error => Ready::ERROR | Ready::PRIORITY,
+            Queue::Normal => Ready::READABLE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,20 +236,22 @@ impl Pinger {
             let n = self
                 .socket
                 .async_io(Interest::WRITABLE, |socket| {
-                    let n = libc::sendto(
-                        socket.as_raw_fd(),
-                        buf.as_ptr().cast::<c_void>(),
-                        buf.len(),
-                        0,
-                        &addr as *const _ as *const libc::sockaddr,
-                        addr_len,
-                    );
+                    retry_pending(|| {
+                        let n = libc::sendto(
+                            socket.as_raw_fd(),
+                            buf.as_ptr().cast::<c_void>(),
+                            buf.len(),
+                            0,
+                            &addr as *const _ as *const libc::sockaddr,
+                            addr_len,
+                        );
 
-                    if n < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
+                        if n < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
 
-                    Ok(n as usize)
+                        Ok(n as usize)
+                    })
                 })
                 .await
                 .map_err(ErrorKind::SendTo)?;
@@ -329,38 +360,22 @@ impl Pinger {
 
         let mut dest = None;
 
-        let (source, readable) = loop {
+        let (queue, source) = loop {
             let mut ready = self
                 .socket
                 .ready(INTEREST)
                 .await
                 .map_err(ErrorKind::RecvFromReady)?;
 
-            let mut flags = 0;
-            let readable = ready.ready().is_readable();
+            let fd = ready.get_ref().as_raw_fd();
 
-            // If we are not reading, then we are making a call to the error
-            // queue.
-            if !readable {
-                flags |= libc::MSG_ERRQUEUE;
-            }
+            let received = receive_next(
+                |queue| unsafe { Self::recv_from(fd, buf, &mut error, &mut dest, queue.flags()) },
+                |queue| ready.clear_ready_matching(queue.ready()),
+            );
 
-            let result = unsafe {
-                Self::recv_from(
-                    ready.get_ref().as_raw_fd(),
-                    buf,
-                    &mut error,
-                    &mut dest,
-                    flags,
-                )
-            };
-
-            match result {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    ready.clear_ready();
-                }
-                Err(err) => return Err(Error::new(ErrorKind::RecvFrom(err))),
-                Ok(addr) => break (addr, readable),
+            if let Some(received) = received.map_err(ErrorKind::RecvFrom)? {
+                break received;
             }
         };
 
@@ -368,7 +383,7 @@ impl Pinger {
             return Err(Error::new(ErrorKind::RecvMissingDestinationAddress));
         };
 
-        if readable {
+        if queue == Queue::Normal {
             let checksum = match (&dest, &source) {
                 (IpAddr::V6(dest), SocketAddr::V6(addr)) => {
                     icmp::v6::checksum(dest, addr.ip(), buf.as_bytes())
@@ -459,6 +474,57 @@ impl Pinger {
             checksum,
             expected_checksum,
         })
+    }
+}
+
+/// Repeat `send` while it fails with what might be a pending error.
+///
+/// An ICMP error sent in reply to one ping fails the next call on the socket,
+/// whichever host that is for, and is cleared by it. The error number does not
+/// tell it apart from a failure of the call itself, but only the latter repeats.
+fn retry_pending<T>(mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retries = 0;
+
+    loop {
+        match send() {
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock && retries < MAX_RETRIES => {
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Receive one message, preferring the error queue.
+///
+/// Calls `drained` for each queue that is found to be empty, and returns `None`
+/// once both are.
+fn receive_next<T>(
+    mut receive: impl FnMut(Queue) -> io::Result<T>,
+    mut drained: impl FnMut(Queue),
+) -> io::Result<Option<(Queue, T)>> {
+    let mut retries = 0;
+
+    loop {
+        match receive(Queue::Error) {
+            Ok(value) => return Ok(Some((Queue::Error, value))),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => drained(Queue::Error),
+            Err(e) => return Err(e),
+        }
+
+        match receive(Queue::Normal) {
+            Ok(value) => return Ok(Some((Queue::Normal, value))),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                drained(Queue::Normal);
+                return Ok(None);
+            }
+            // A pending error, whose message has reached the error queue since
+            // that was read.
+            Err(e) if e.raw_os_error().is_some() && retries < MAX_RETRIES => {
+                retries += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -588,5 +654,129 @@ fn set_packet_info(socket: &OwnedFd, level: c_int, packet_info: c_int) -> io::Re
             (&on as *const c_int).cast(),
             size_of::<c_int>() as libc::socklen_t,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::VecDeque;
+
+    fn errno(code: c_int) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn send_again_after_pending_errors() {
+        let mut results = VecDeque::from([
+            Err(errno(libc::EHOSTUNREACH)),
+            Err(errno(libc::ENETUNREACH)),
+            Ok(16),
+        ]);
+
+        let result = retry_pending(|| results.pop_front().unwrap());
+        assert_eq!(result.unwrap(), 16);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn send_reports_repeated_error() {
+        let mut calls = 0;
+
+        let result = retry_pending(|| {
+            calls += 1;
+            Err::<(), _>(errno(libc::ENETUNREACH))
+        });
+
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENETUNREACH));
+        assert_eq!(calls, 1 + MAX_RETRIES);
+    }
+
+    #[test]
+    fn send_does_not_retry_when_blocked() {
+        let mut calls = 0;
+
+        let result = retry_pending(|| {
+            calls += 1;
+            Err::<(), _>(errno(libc::EAGAIN))
+        });
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 1);
+    }
+
+    /// Receive from the given results, returning what was received and which
+    /// queues were drained.
+    fn receive(
+        results: impl IntoIterator<Item = (Queue, io::Result<u32>)>,
+    ) -> (io::Result<Option<(Queue, u32)>>, Vec<Queue>) {
+        let mut results = results.into_iter();
+        let mut drained = Vec::new();
+
+        let result = receive_next(
+            |queue| {
+                let (expected, result) = results.next().unwrap();
+                assert_eq!(queue, expected);
+                result
+            },
+            |queue| drained.push(queue),
+        );
+
+        assert!(results.next().is_none());
+        (result, drained)
+    }
+
+    #[test]
+    fn receive_error_before_reply() {
+        let (result, drained) = receive([(Queue::Error, Ok(1))]);
+        assert_eq!(result.unwrap(), Some((Queue::Error, 1)));
+        assert_eq!(drained, []);
+    }
+
+    #[test]
+    fn receive_reply_keeps_queue_ready() {
+        let (result, drained) = receive([
+            (Queue::Error, Err(errno(libc::EAGAIN))),
+            (Queue::Normal, Ok(1)),
+        ]);
+
+        assert_eq!(result.unwrap(), Some((Queue::Normal, 1)));
+        assert_eq!(drained, [Queue::Error]);
+    }
+
+    #[test]
+    fn receive_nothing_drains_both_queues() {
+        let (result, drained) = receive([
+            (Queue::Error, Err(errno(libc::EAGAIN))),
+            (Queue::Normal, Err(errno(libc::EAGAIN))),
+        ]);
+
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(drained, [Queue::Error, Queue::Normal]);
+    }
+
+    #[test]
+    fn receive_pending_error_reads_error_queue_again() {
+        let (result, drained) = receive([
+            (Queue::Error, Err(errno(libc::EAGAIN))),
+            (Queue::Normal, Err(errno(libc::EHOSTUNREACH))),
+            (Queue::Error, Ok(1)),
+        ]);
+
+        assert_eq!(result.unwrap(), Some((Queue::Error, 1)));
+        assert_eq!(drained, [Queue::Error]);
+    }
+
+    #[test]
+    fn receive_reports_repeated_error() {
+        let (result, _) = receive((0..=MAX_RETRIES).flat_map(|_| {
+            [
+                (Queue::Error, Err(errno(libc::EAGAIN))),
+                (Queue::Normal, Err(errno(libc::ENOMEM))),
+            ]
+        }));
+
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
     }
 }
