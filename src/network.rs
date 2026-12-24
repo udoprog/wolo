@@ -379,4 +379,14 @@ mod tests {
         let location = wake_location(vec![host], id).await;
         assert_eq!(location, format!("/network?woke={id}#host-{id}"));
     }
+
+    #[test]
+    fn durations_below_a_second_use_one_unit() {
+        let micros = |n| duration(Duration::from_micros(n)).to_string();
+        assert_eq!(micros(0), "0µs");
+        assert_eq!(micros(999), "999µs");
+        assert_eq!(micros(1_000), "1ms");
+        assert_eq!(micros(999_999), "999ms");
+        assert_eq!(micros(1_500_000), "1s");
+    }
 }

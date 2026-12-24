@@ -153,3 +153,54 @@ pub fn checksum(src: &Ipv6Addr, dst: &Ipv6Addr, icmp: &[u8]) -> u16 {
 
     !(sum as u16)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+    const B: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+    #[test]
+    fn checksum_ignores_the_stored_one() {
+        let mut data = *b"\x81\x00\xad\xb2\x12\x34\x00\x07abcd";
+        assert_eq!(checksum(&A, &B, &data), 0xadb2);
+
+        data[2] = 0;
+        assert_eq!(checksum(&A, &B, &data), 0xadb2);
+    }
+
+    #[test]
+    fn checksum_pads_an_odd_length() {
+        let data = *b"\x81\x00\x00\x00\x12\x34\x00\x07abc";
+        assert_eq!(checksum(&A, &B, &data), 0xae17);
+    }
+
+    #[test]
+    fn checksum_covers_the_addresses() {
+        let data = *b"\x81\x00\x00\x00\x12\x34\x00\x07";
+        assert_ne!(checksum(&A, &B, &data), checksum(&A, &A, &data));
+        assert_ne!(checksum(&A, &B, &data), checksum(&B, &B, &data));
+    }
+
+    #[test]
+    fn header_fields_are_big_endian() {
+        let bytes = [1, 3, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let mut header = Header::from_array(bytes);
+
+        assert_eq!(header.ty, Type::UNREACHABLE);
+        assert_eq!(header.code, 3);
+        assert_eq!(header.checksum(), 0x1234);
+        assert_eq!(header.identifier(), 0x5678);
+        assert_eq!(header.sequence(), 0x9abc);
+        assert_eq!(header.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn header_setters_write_big_endian() {
+        let mut header = Header::ZEROED;
+        header.ty = Type::ECHO_REQUEST;
+        header.set_sequence(0x9abc);
+        assert_eq!(header.as_bytes(), [128, 0, 0, 0, 0, 0, 0x9a, 0xbc]);
+    }
+}

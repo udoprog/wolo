@@ -506,6 +506,74 @@ mod tests {
         config
     }
 
+    fn errors(file: &str) -> Vec<String> {
+        let diag = Diagnostics::new();
+
+        Config::default()
+            .add_from_slice(file.as_bytes(), &diag)
+            .unwrap();
+
+        diag.into_errors()
+    }
+
+    #[test]
+    fn errors_name_the_key() {
+        assert_eq!(
+            errors("bind = 1\nhome = true"),
+            [
+                ".bind: expected string, found integer",
+                ".home: expected string, found boolean",
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert_eq!(
+            errors("bin = \"x\"\n[hosts.a]\nmac = []\n[mokuro.\"/a\"]\nname = 1"),
+            [
+                ".hosts.a.mac: unexpected key of type array",
+                ".mokuro./a.name: unexpected key of type integer",
+                ".bin: unexpected key of type string",
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_with_dots_are_quoted() {
+        assert_eq!(
+            errors("[hosts.\"example.com\"]\nignore = 1"),
+            [".hosts.\"example.com\".ignore: expected boolean, found integer"]
+        );
+    }
+
+    #[test]
+    fn hosts_have_to_be_a_table_or_array() {
+        assert_eq!(
+            errors("hosts = \"a\""),
+            [".hosts: expected table or array, found string"]
+        );
+
+        assert_eq!(
+            errors("[hosts]\na = 1"),
+            [".hosts.a: unexpected value of type integer"]
+        );
+    }
+
+    #[test]
+    fn bad_mac_address_is_an_error() {
+        let errors = errors(
+            "[hosts.a]\nmacs = [\"00:11:22:33:44:55\", \"nope\"]\n[hosts.b]\nmacs = \"nope\"",
+        );
+
+        let [a, b] = errors.as_slice() else {
+            panic!("expected two errors: {errors:?}");
+        };
+
+        assert!(a.starts_with(".hosts.a.macs[1]: "), "{a}");
+        assert!(b.starts_with(".hosts.b.macs: "), "{b}");
+    }
+
     #[test]
     fn later_config_keeps_earlier_keys() {
         let config = load(&[

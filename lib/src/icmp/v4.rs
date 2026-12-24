@@ -163,3 +163,66 @@ pub fn checksum(icmp: &[u8]) -> u16 {
 
     !(sum as u16)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_of_the_rfc_1071_example() {
+        // The third and fourth bytes are where the checksum itself is stored.
+        let data = [0x00, 0x01, 0, 0, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(checksum(&data), 0x220d);
+    }
+
+    #[test]
+    fn checksum_of_an_echo_request_ignores_the_stored_one() {
+        let mut data = vec![0x08, 0x00, 0x4d, 0x5a, 0x00, 0x01, 0x00, 0x01];
+        data.extend_from_slice(b"abcdefghijklmnopqrstuvwabcdefghi");
+        assert_eq!(checksum(&data), 0x4d5a);
+
+        data[2] = 0;
+        assert_eq!(checksum(&data), 0x4d5a);
+    }
+
+    #[test]
+    fn checksum_pads_an_odd_length() {
+        let data = [8, 0, 0, 0, 0, 1, 0, 1, b'a', b'b', b'c'];
+        assert_eq!(checksum(&data), 0x339b);
+    }
+
+    #[test]
+    fn checksum_folds_every_carry() {
+        assert_eq!(checksum(&[0xff; 1500]), 0);
+    }
+
+    #[test]
+    fn checksum_of_truncated_messages() {
+        assert_eq!(checksum(&[]), 0xffff);
+        assert_eq!(checksum(&[8]), 0xffff);
+        assert_eq!(checksum(&[8, 0]), 0xf7ff);
+        assert_eq!(checksum(&[8, 0, 0x12]), 0xf7ff);
+    }
+
+    #[test]
+    fn header_fields_are_big_endian() {
+        let bytes = [3, 1, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let mut header = Header::from_array(bytes);
+
+        assert_eq!(header.ty, Type::UNREACHABLE);
+        assert_eq!(header.code, 1);
+        assert_eq!(header.checksum(), 0x1234);
+        assert_eq!(header.identifier(), 0x5678);
+        assert_eq!(header.sequence(), 0x9abc);
+        assert_eq!(header.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn header_setters_write_big_endian() {
+        let mut header = Header::ZEROED;
+        header.ty = Type::ECHO_REQUEST;
+        header.set_checksum(0x1234);
+        header.set_sequence(0x9abc);
+        assert_eq!(header.as_bytes(), [8, 0, 0x12, 0x34, 0, 0, 0x9a, 0xbc]);
+    }
+}
