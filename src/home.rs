@@ -30,12 +30,8 @@ struct Link {
 }
 
 fn parse_link(line: &str) -> Option<Link> {
-    let at = line.find('(')?;
-
-    let (title, href) = line.split_at_checked(at)?;
-
-    let title = title.trim_start_matches('[').trim_end_matches(']');
-    let href = href.trim_start_matches('(').trim_end_matches(')');
+    let (title, href) = line.strip_prefix('[')?.split_once("](")?;
+    let href = href.strip_suffix(')')?;
 
     Some(Link {
         title: title.trim().to_owned(),
@@ -103,30 +99,65 @@ impl HomePage {
             }
 
             let line = line.trim();
-            let mut chars = line.chars();
 
-            let Some(head) = chars.next() else {
+            if line.is_empty() {
                 continue;
-            };
-
-            match head {
-                '#' => {
-                    self.title = Cow::Owned(chars.as_str().trim().to_owned());
-                    continue;
-                }
-                '*' => {
-                    let Some(link) = parse_link(chars.as_str().trim()) else {
-                        continue;
-                    };
-
-                    self.links.push(link);
-                    continue;
-                }
-                _ => {
-                    self.text.push_str(line);
-                    self.text.push('\n');
-                }
             }
+
+            if let Some(title) = line.strip_prefix('#') {
+                self.title = Cow::Owned(title.trim().to_owned());
+                continue;
+            }
+
+            if let Some(link) = line.strip_prefix('*').and_then(|l| parse_link(l.trim())) {
+                self.links.push(link);
+                continue;
+            }
+
+            self.text.push_str(line);
+            self.text.push('\n');
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn check(line: &str, expected: Option<(&str, &str)>) {
+        let link = parse_link(line);
+        let link = link.as_ref().map(|l| (l.title.as_str(), l.href.as_str()));
+        assert_eq!(link, expected, "{line}");
+    }
+
+    #[test]
+    fn links() {
+        check("[Network](/network)", Some(("Network", "/network")));
+        check("[ A ]( /a )", Some(("A", "/a")));
+        check("[A (b)](http://x/y_(z))", Some(("A (b)", "http://x/y_(z)")));
+        check("[A [b]](/a)", Some(("A [b]", "/a")));
+        check("[Å](/ö)", Some(("Å", "/ö")));
+    }
+
+    #[test]
+    fn not_links() {
+        check("", None);
+        check("text (with parentheses)", None);
+        check("[A]", None);
+        check("[A] (/a)", None);
+        check("[A](/a", None);
+        check("[A](/a) and more", None);
+    }
+
+    #[tokio::test]
+    async fn starred_line_without_a_link_is_text() {
+        let mut page = HomePage::new();
+        page.populate("# Title\n\n* [A](/a)\n* plain\nmore\n".as_bytes())
+            .await;
+
+        assert_eq!(page.title, "Title");
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.text, "* plain\nmore\n");
     }
 }

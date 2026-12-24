@@ -31,7 +31,7 @@ struct S {
     templates: Templates,
     hosts: hosts::State,
     showcase: showcase::Helper,
-    home: home::HomePage,
+    home: home::Home,
     socket: BroadcastSocket,
 }
 
@@ -43,7 +43,6 @@ pub(super) async fn router(
     showcase: showcase::Helper,
     home: home::Home,
 ) -> Result<Router> {
-    let home = home.build().await;
     let socket = BroadcastSocket::bind()
         .await
         .context(Message::BindingBroadcastSocket)?;
@@ -138,6 +137,7 @@ async fn entry(
         error: Option<&'static str>,
     }
 
+    let home = home.build().await;
     let mut showcase = showcase.lock().await;
 
     let hosts = hosts.hosts().await;
@@ -145,7 +145,7 @@ async fn entry(
 
     let mut context = Context {
         hash: crate::embed::hash(),
-        title: home.title.clone().into_owned(),
+        title: home.title.into_owned(),
         prefix,
         hosts: Vec::new(),
         error: match query.error.as_deref() {
@@ -341,7 +341,7 @@ mod tests {
             templates: crate::utils::load_templates().unwrap(),
             hosts: hosts::State::with_hosts(hosts),
             showcase: showcase::new(false),
-            home: home::HomePage::new(),
+            home: home::new(Vec::new()),
             socket: BroadcastSocket::bind().await.unwrap(),
         };
 
