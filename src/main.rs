@@ -309,7 +309,7 @@ async fn inner(opts: Opts) -> Result<()> {
         clippy::disallowed_types,
         reason = "the one filesystem, handed to everything else"
     )]
-    let fs = Filesystem::from(terrarium::Real);
+    let fs = Filesystem::from(terrarium::Real::new());
 
     let mut config = Config::default();
 
